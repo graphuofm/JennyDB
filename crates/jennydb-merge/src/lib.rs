@@ -581,6 +581,10 @@ async fn merge_once(
     tx.batch_execute("SET LOCAL search_path = pg_catalog")
         .await
         .map_err(pg)?;
+    // Keep the garbage collector out while this transaction relies on what it reads.
+    tx.batch_execute(jennydb_store::WRITER_GUARD)
+        .await
+        .map_err(pg)?;
     tx.execute(
         "SELECT pg_advisory_xact_lock(hashtext('jennydb:merge:' || $1)::bigint)",
         &[&target],
@@ -909,6 +913,9 @@ pub async fn resolve_conflict(
     let pg = |e: tokio_postgres::Error| from_pg(&e);
     let mut client = store.connection().await?;
     let tx = client.transaction().await.map_err(pg)?;
+    tx.batch_execute(jennydb_store::WRITER_GUARD)
+        .await
+        .map_err(pg)?;
     let found = tx
         .query_opt(
             "SELECT target, path, status FROM jennydb.conflicts WHERE id = $1 FOR UPDATE",

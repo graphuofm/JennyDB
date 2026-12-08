@@ -465,6 +465,11 @@ impl Store {
         let pg = |e: tokio_postgres::Error| from_pg(&e);
         let mut client = self.client().await?;
         let tx = client.transaction().await.map_err(pg)?;
+        // Before checking that the Nodes exist: keep the garbage collector out. A reader
+        // role fails here, with the permission error it should get.
+        tx.batch_execute(crate::gc::WRITER_GUARD)
+            .await
+            .map_err(pg)?;
 
         // Lock the branch. Row-level security hides rows the caller may not update.
         let locked = tx

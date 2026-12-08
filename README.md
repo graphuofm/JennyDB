@@ -36,7 +36,7 @@ What exists today:
 | Queries in plain SQL: `nodes_at`, `path_at`, `diff`, `log`, `derivation`, `stats` | done |
 | Merge: fast-forward, union of nodes, path policies, conflicts, gates, verification of what is merged | done |
 | Merge queue, worker, external gate commands | done (as a library; the `merge-worker` command comes with the full CLI) |
-| Garbage collection | not started |
+| Garbage collection | done (as a library; the `gc` command comes with the full CLI) |
 | Full CLI, Python SDK, MCP server | not started |
 
 ## Try what is there

@@ -104,6 +104,10 @@ impl Store {
 
         let mut client = self.client().await?;
         let tx = client.transaction().await.map_err(pg)?;
+        // Before looking at what is stored: keep the garbage collector out.
+        tx.batch_execute(crate::gc::WRITER_GUARD)
+            .await
+            .map_err(pg)?;
         let mut report = WriteReport::default();
 
         // ---- 1. Which objects are already there? ---------------------------------------

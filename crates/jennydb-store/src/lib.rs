@@ -10,6 +10,7 @@
 //!   write path and verified reads (SPEC 6.1)
 //! - [`branch`]: branches and commits (SPEC 6.2)
 //! - [`coord`]: task leases and the shared key-value store (SPEC 6.7)
+//! - [`Store::gc`]: garbage collection (SPEC 6.8)
 //! - [`error`]: Postgres error codes mapped to the codes of SPEC section 10
 
 pub mod branch;
@@ -17,6 +18,7 @@ mod conn;
 pub mod coord;
 mod doctor;
 pub mod error;
+mod gc;
 mod migrate;
 mod query;
 #[cfg(feature = "testing")]
@@ -27,6 +29,7 @@ pub use branch::{CommitInfo, CommitRequest, Identity, Page, RefInfo};
 pub use conn::{Store, TlsMode};
 pub use coord::Lease;
 pub use doctor::{AuditVerification, Check, CheckStatus, DoctorReport};
+pub use gc::{GcReport, WRITER_GUARD};
 pub use jennydb_core as core;
 pub use migrate::{
     InitOptions, InitReport, MIGRATIONS, Migration, ROLES_MIGRATION, SCHEMA_VERSION_MAX,
