@@ -5,6 +5,10 @@
 //! union of both sides, so Nodes never conflict; only named paths can, and the policy
 //! says who wins.
 //!
+//! Protected branches are merged through a queue: agents [`enqueue`] a request and a
+//! [`Worker`] with the merger role processes it, running the configured gates
+//! (in-process ones or external commands, see [`CommandGate`]).
+//!
 //! Before anything is merged, every commit and Node that the target does not have yet
 //! is checked against its object: the bytes must hash to the id, and the query rows the
 //! database serves must say exactly what the object says. Postgres cannot check this
@@ -22,6 +26,12 @@ use jennydb_core::node::DEFAULT_CONTENT_TYPE;
 use jennydb_core::{Commit, Error, ErrorCode, Node, ObjectId, ObjectType};
 use jennydb_store::error::from_pg;
 use jennydb_store::{CommitInfo, NodeInfo, Store};
+
+mod command_gate;
+mod queue;
+
+pub use command_gate::CommandGate;
+pub use queue::{GateConfig, MergeRequest, Worker, WorkerConfig, enqueue, request_status};
 
 pub type Result<T> = std::result::Result<T, Error>;
 

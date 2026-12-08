@@ -5,8 +5,7 @@ trusted: an agent can be wrong, and it can be manipulated by text it reads. This
 says what the database enforces, what it cannot enforce, and how to deploy accordingly.
 
 Status: JennyDB is in early development. This page describes what the current code
-enforces. The merge queue worker is not built yet; merging is available as a library
-call.
+enforces.
 
 ## Roles
 
@@ -55,6 +54,10 @@ below that says "its own" is decided by the database role, not by a name the age
   branch or whether it is protected, or rewrite who asked for a merge.
 - **A branch under legal hold is frozen** for its owner, and a protected or held branch
   cannot be deleted by anyone until an admin releases it.
+- **The merge worker does not take orders about protected branches.** For a protected
+  target it applies its own configured policy and ignores the one sent with the request.
+  For an unprotected target it merges only when the role that asked owns that branch,
+  so the queue cannot be used to write into someone else's branch.
 - **Privileged functions are not reachable.** No trigger function, and no function that
   runs with the owner's rights other than the two delete helpers, can be executed by any
   role. The audit function also refuses to run for any table but `jennydb.refs`.

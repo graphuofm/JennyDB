@@ -35,7 +35,8 @@ What exists today:
 | Writes, commits, branches (deduplicated, safe under concurrency) | done |
 | Queries in plain SQL: `nodes_at`, `path_at`, `diff`, `log`, `derivation`, `stats` | done |
 | Merge: fast-forward, union of nodes, path policies, conflicts, gates, verification of what is merged | done |
-| Merge queue worker, external gate commands, garbage collection | not started |
+| Merge queue, worker, external gate commands | done (as a library; the `merge-worker` command comes with the full CLI) |
+| Garbage collection | not started |
 | Full CLI, Python SDK, MCP server | not started |
 
 ## Try what is there

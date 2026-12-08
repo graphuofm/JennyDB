@@ -14,8 +14,9 @@ workspace = true
 jennydb-core = { workspace = true }
 jennydb-store = { workspace = true }
 deadpool-postgres = { workspace = true }
+tokio = { workspace = true, features = ["process", "io-util"] }
 tokio-postgres = { workspace = true }
 
 [dev-dependencies]
 jennydb-store = { workspace = true, features = ["testing"] }
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["sync"] }

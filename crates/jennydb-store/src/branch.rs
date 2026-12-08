@@ -254,7 +254,7 @@ impl Store {
         Ok(Page { items, next_cursor })
     }
 
-    /// Creates a branch at the head of `from`. If a branch of that name already exists
+    /// Creates a branch at `from`: the head of a branch or tag, or a commit id. If a branch of that name already exists
     /// and belongs to the caller it is returned as it is (`created` is false); if it
     /// belongs to someone else the result is `REF_EXISTS`.
     pub async fn create_branch(
@@ -264,7 +264,8 @@ impl Store {
         ttl_days: Option<u32>,
     ) -> Result<(RefInfo, bool)> {
         check_ref_name(name)?;
-        let base = self.get_ref(from).await?;
+        // `from` is a branch or tag name, or a commit id: any commit can be branched from.
+        let base = self.resolve_commit(from).await?;
         // A connection is never held across a call that takes another one: with a full
         // pool, every task would wait for a second connection and none would finish.
         let sql = format!(
@@ -276,7 +277,7 @@ impl Store {
         let created = {
             let client = self.client().await?;
             client
-                .query_opt(&sql, &[&name, &base.commit_id.as_bytes().as_slice(), &ttl])
+                .query_opt(&sql, &[&name, &base.as_bytes().as_slice(), &ttl])
                 .await
                 .map_err(|e| from_pg(&e))?
         };
