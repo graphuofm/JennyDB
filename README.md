@@ -39,7 +39,7 @@ What exists today:
 | Garbage collection (`jennydb gc`) | done |
 | Command line: every command, `--json`, exit codes, `jennydb.toml` | done |
 | MCP server (`jennydb mcp`): 12 tools over stdio | done |
-| Python SDK | not started |
+| Python SDK (`import jennydb`), typed, one abi3 wheel for Python 3.9+ | done, not on PyPI |
 
 ## Try what is there
 
@@ -118,6 +118,39 @@ changes through the merge queue (`jennydb merge-worker`, run by you).
 What agents read back was written by other agents. Treat it as data: see
 [docs/security.md](docs/security.md).
 
+### From Python
+
+```python
+import jennydb
+
+db = jennydb.connect()                         # reads JENNYDB_URL
+br = db.branch(task="lemma-42")                # agents/<you>/lemma-42, from main
+
+if db.claim("subgoal/lemma-42"):
+    n = br.put("lemma", lean_source, attrs={"statement": stmt, "verified": True},
+               derived_from=[lemma_a, lemma_b])
+    br.commit("prove lemma-42 by induction")
+    db.merge_request(br.name, into="main")
+
+print(db.stats().dedup_ratio)
+```
+
+The SDK is a thin, synchronous layer over the same Rust core as the command line. A
+`Database` is thread-safe and has its own connection pool; a `Branch` buffers `put`,
+`retract` and `set_path` until `commit`. Content can be `str`, `bytes`, or a `dict` or
+`list` (stored as JSON), and comes back the same way from `db.read(node)`. Errors are
+subclasses of `jennydb.Error` with `code`, `message` and `hint`, one class per code
+(`jennydb.RefConflict`, `jennydb.LeaseHeld`, ...). Type stubs are included.
+
+It is not on PyPI yet. To build it from this repository:
+
+```sh
+cd python
+python -m venv .venv && . .venv/bin/activate
+pip install maturin
+maturin develop --release                      # builds and installs the jennydb package
+```
+
 ### Connecting
 
 `JENNYDB_URL` is a normal Postgres connection string, with the usual `sslmode` values:
@@ -145,6 +178,12 @@ cargo fmt --check && cargo clippy --workspace --all-targets -- -D warnings
 
 Tests run against a real Postgres and fail if it is not reachable. Set
 `JENNYDB_TEST_URL` to use another server; set `JENNYDB_SKIP_PG=1` to skip them.
+
+The Python tests use the same server:
+
+```sh
+cd python && pip install maturin pytest 'psycopg[binary]' && maturin develop && pytest
+```
 
 Security model and deployment checklist: [docs/security.md](docs/security.md).
 

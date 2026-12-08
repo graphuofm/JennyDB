@@ -10,10 +10,12 @@ requires-python = ">=3.9"
 authors = [{ name = "Jiacheng Ding" }, { name = "Xiaofei Zhang" }]
 
 [project.optional-dependencies]
-test = ["pytest"]
+# The tests create and drop databases, which needs a Postgres driver.
+test = ["pytest", "psycopg[binary]"]
 
 [tool.maturin]
 module-name = "jennydb._native"
+exclude = ["**/__pycache__/**"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

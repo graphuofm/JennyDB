@@ -19,4 +19,8 @@ unsafe_code = "forbid"
 
 [dependencies]
 jennydb-core = { path = "../crates/jennydb-core" }
+jennydb-store = { path = "../crates/jennydb-store" }
+jennydb-merge = { path = "../crates/jennydb-merge" }
 pyo3 = { version = "0.30", features = ["abi3-py39"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+tokio = { version = "1", features = ["rt-multi-thread"] }
