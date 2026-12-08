@@ -348,6 +348,18 @@ impl Store {
         Ok(found.remove(0).info)
     }
 
+    /// Metadata and previews of several Nodes, in no particular order. Ids that do not
+    /// exist are left out.
+    pub async fn node_infos(&self, ids: &[ObjectId]) -> Result<Vec<NodeInfo>> {
+        let mut found = Vec::new();
+        for batch in ids.chunks(MAX_PAGE) {
+            let mut rows = self.node_rows(batch).await?;
+            self.add_previews(&mut rows).await?;
+            found.extend(rows.into_iter().map(|r| r.info));
+        }
+        Ok(found)
+    }
+
     async fn node_rows(&self, ids: &[ObjectId]) -> Result<Vec<NodeRow>> {
         let keys: Vec<&[u8]> = ids.iter().map(|id| id.as_bytes().as_slice()).collect();
         let sql =

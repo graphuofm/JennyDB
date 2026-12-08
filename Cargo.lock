@@ -738,6 +738,13 @@ dependencies = [
 [[package]]
 name = "jennydb-merge"
 version = "0.1.0"
+dependencies = [
+ "deadpool-postgres",
+ "jennydb-core",
+ "jennydb-store",
+ "tokio",
+ "tokio-postgres",
+]
 
 [[package]]
 name = "jennydb-store"

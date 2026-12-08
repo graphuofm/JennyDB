@@ -20,7 +20,7 @@ JennyDB is being built in the open and is **not ready for use**.
 |---|---|
 | Object format | Implemented, **not frozen**. Ids may still change. |
 | Database schema | Migrations exist, **not released**. They may still change. |
-| Permissions | Hardened and tested, see [docs/security.md](docs/security.md). Merge-time verification is not built yet. |
+| Permissions | Hardened and attacked by independent reviewers, see [docs/security.md](docs/security.md). |
 | Releases | None. Nothing is published to PyPI or crates.io. |
 | License | Not chosen yet. Until a license is added, the code is here to be read. |
 
@@ -34,7 +34,8 @@ What exists today:
 | Task leases and shared key-value store | done |
 | Writes, commits, branches (deduplicated, safe under concurrency) | done |
 | Queries in plain SQL: `nodes_at`, `path_at`, `diff`, `log`, `derivation`, `stats` | done |
-| Merge, merge queue, gates, garbage collection | not started |
+| Merge: fast-forward, union of nodes, path policies, conflicts, gates, verification of what is merged | done |
+| Merge queue worker, external gate commands, garbage collection | not started |
 | Full CLI, Python SDK, MCP server | not started |
 
 ## Try what is there

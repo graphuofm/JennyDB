@@ -4,8 +4,9 @@ JennyDB lives inside your Postgres and is used by many agents that are only part
 trusted: an agent can be wrong, and it can be manipulated by text it reads. This page
 says what the database enforces, what it cannot enforce, and how to deploy accordingly.
 
-Status: JennyDB is in early development. This page describes what the current schema
-enforces; the merge-time checks marked "planned" are not built yet.
+Status: JennyDB is in early development. This page describes what the current code
+enforces. The merge queue worker is not built yet; merging is available as a library
+call.
 
 ## Roles
 
@@ -69,9 +70,11 @@ JennyDB does not use extensions. So:
   honest writer does; the honest write is then a no-op and reads of that id fail until an
   operator removes the bad row. The same holds for the query rows of a new node or commit.
   This damages availability of that one piece of content, never the content of `main`:
-  *(planned)* the merge worker verifies every object and query row it is about to merge
-  against the object bytes and refuses anything inconsistent. The bad row carries the
-  `db_user` of whoever wrote it.
+  before anything is merged, every commit and node the target does not have yet is
+  checked against its object (the bytes hash to the id, and the query rows say exactly
+  what the object says, including that a commit's generation follows from its parents).
+  Anything inconsistent stops the merge. The bad row carries the `db_user` of whoever
+  wrote it, and honest writers of the same id get `CORRUPT_OBJECT` naming that role.
 - **The key-value store is shared.** Any agent may write any key; the version check
   prevents lost updates, not unwanted ones.
 - **Storage can be spent.** An agent can write a lot of data, and can keep its own

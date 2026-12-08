@@ -499,6 +499,14 @@ impl Store {
         self.pool.get().await.map_err(|e| from_pool(&e))
     }
 
+    /// A pooled connection, for the other JennyDB crates that run their own
+    /// transactions (the merge crate). Never hold one while calling a `Store` method:
+    /// with a full pool every task would wait for a second connection.
+    #[doc(hidden)]
+    pub async fn connection(&self) -> Result<deadpool_postgres::Object> {
+        self.client().await
+    }
+
     /// The TLS mode this store was asked to use.
     pub fn tls_mode(&self) -> TlsMode {
         self.tls
