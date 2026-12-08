@@ -1,0 +1,22 @@
+{
+  "name": "node_minimal",
+  "description": "A Node with only the required field.",
+  "format_version": 1,
+  "kind": "node",
+  "input": {
+    "kind": "note"
+  },
+  "expected": {
+    "id": "b4f5fe48d807ade40764b852a2ca549359b640df30cfb75eb346f9d11b5525b0",
+    "body_hex": "a100646e6f7465",
+    "refs": [],
+    "objects": [
+      {
+        "type": "node",
+        "id": "b4f5fe48d807ade40764b852a2ca549359b640df30cfb75eb346f9d11b5525b0",
+        "len": 7,
+        "body_hex": "a100646e6f7465"
+      }
+    ]
+  }
+}

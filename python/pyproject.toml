@@ -1,0 +1,19 @@
+[build-system]
+requires = ["maturin>=1.7,<2"]
+build-backend = "maturin"
+
+[project]
+name = "jennydb"
+version = "0.1.0"
+description = "Versioned, deduplicated agent work in your existing Postgres."
+requires-python = ">=3.9"
+authors = [{ name = "Jiacheng Ding" }, { name = "Xiaofei Zhang" }]
+
+[project.optional-dependencies]
+test = ["pytest"]
+
+[tool.maturin]
+module-name = "jennydb._native"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

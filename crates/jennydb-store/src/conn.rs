@@ -1,0 +1,701 @@
+//! Connections: the pool, and TLS the way Postgres users expect it.
+//!
+//! The connection string is a normal Postgres one, in URL form
+//! (`postgresql://user:pass@host:5432/db?sslmode=verify-full`) or keyword form
+//! (`host=... user=... dbname=...`). TLS follows the libpq `sslmode` values:
+//!
+//! | sslmode | Encrypted | Certificate chain checked | Host name checked |
+//! |---|---|---|---|
+//! | `disable` | no | – | – |
+//! | `prefer` (default) | if the server offers it | no | no |
+//! | `require` | yes | no | no |
+//! | `verify-ca` | yes | yes | no |
+//! | `verify-full` | yes | yes | yes |
+//!
+//! `sslrootcert=<file>` names a PEM bundle of trusted roots (for Amazon RDS, the RDS
+//! certificate bundle). Without it the system trust store is used.
+//!
+//! TLS is implemented with rustls, so the static binaries need no OpenSSL.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use deadpool_postgres::{Manager, ManagerConfig, Pool, RecyclingMethod};
+use jennydb_core::Error;
+use rustls::client::WebPkiServerVerifier;
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::crypto::{CryptoProvider, verify_tls12_signature, verify_tls13_signature};
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::{
+    CertificateError, ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme,
+};
+use tokio_postgres::config::SslMode;
+use tokio_postgres_rustls::MakeRustlsConnect;
+
+use crate::Result;
+use crate::error::{connection_failed, from_pool};
+
+/// SPEC-GAP: the spec does not size the pool. Small, because every JennyDB process
+/// holds its own pool and Postgres connections are expensive.
+const POOL_SIZE: usize = 8;
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How the connection is protected. See the module docs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum TlsMode {
+    Disable,
+    Prefer,
+    Require,
+    VerifyCa,
+    VerifyFull,
+}
+
+impl TlsMode {
+    fn parse(value: &str) -> Result<TlsMode> {
+        match value {
+            "disable" => Ok(TlsMode::Disable),
+            // libpq's "allow" tries without TLS first; treated as "prefer" here.
+            "allow" | "prefer" => Ok(TlsMode::Prefer),
+            "require" => Ok(TlsMode::Require),
+            "verify-ca" => Ok(TlsMode::VerifyCa),
+            "verify-full" => Ok(TlsMode::VerifyFull),
+            _ => Err(Error::invalid_argument(
+                "sslmode",
+                "must be disable, prefer, require, verify-ca or verify-full",
+            )),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TlsMode::Disable => "disable",
+            TlsMode::Prefer => "prefer",
+            TlsMode::Require => "require",
+            TlsMode::VerifyCa => "verify-ca",
+            TlsMode::VerifyFull => "verify-full",
+        }
+    }
+}
+
+/// A parsed connection string.
+#[derive(Debug, Clone)]
+pub(crate) struct ConnSpec {
+    pub config: tokio_postgres::Config,
+    pub tls: TlsMode,
+    pub root_cert: Option<PathBuf>,
+}
+
+impl ConnSpec {
+    /// Parses a connection string. `sslmode` and `sslrootcert` are handled here (the
+    /// Postgres client library knows only part of them); the rest is passed on.
+    pub fn parse(conn: &str) -> Result<ConnSpec> {
+        let conn = conn.trim();
+        let is_url = conn.starts_with("postgres://") || conn.starts_with("postgresql://");
+        let (rest, sslmode, sslrootcert) = if is_url {
+            take_tls_from_url(conn)
+        } else {
+            take_tls_from_keywords(conn)
+        };
+        let tls = match sslmode {
+            Some(value) => TlsMode::parse(&value)?,
+            None => TlsMode::Prefer,
+        };
+        let root_cert = match sslrootcert.as_deref() {
+            None | Some("") | Some("system") => None,
+            Some(path) => Some(PathBuf::from(path)),
+        };
+        let mut config: tokio_postgres::Config =
+            rest.parse().map_err(|e: tokio_postgres::Error| {
+                // The parser's message names the bad option but never echoes its value.
+                connection_failed(format_args!("the connection string is not valid ({e})"))
+            })?;
+        config.ssl_mode(match tls {
+            TlsMode::Disable => SslMode::Disable,
+            TlsMode::Prefer => SslMode::Prefer,
+            _ => SslMode::Require,
+        });
+        if config.get_connect_timeout().is_none() {
+            config.connect_timeout(CONNECT_TIMEOUT);
+        }
+        if config.get_application_name().is_none() {
+            config.application_name("jennydb");
+        }
+        Ok(ConnSpec {
+            config,
+            tls,
+            root_cert,
+        })
+    }
+}
+
+/// Removes `sslmode` and `sslrootcert` from the query of a connection URL.
+fn take_tls_from_url(url: &str) -> (String, Option<String>, Option<String>) {
+    let Some((base, query)) = url.split_once('?') else {
+        return (url.to_owned(), None, None);
+    };
+    let (mut mode, mut root, mut kept) = (None, None, Vec::new());
+    for pair in query.split('&').filter(|p| !p.is_empty()) {
+        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+        match key {
+            "sslmode" => mode = Some(percent_decode(value)),
+            "sslrootcert" => root = Some(percent_decode(value)),
+            _ => kept.push(pair),
+        }
+    }
+    let rest = if kept.is_empty() {
+        base.to_owned()
+    } else {
+        format!("{base}?{}", kept.join("&"))
+    };
+    (rest, mode, root)
+}
+
+/// Removes `sslmode` and `sslrootcert` from a `key=value key='quoted value'` string.
+fn take_tls_from_keywords(conn: &str) -> (String, Option<String>, Option<String>) {
+    let (mut mode, mut root, mut kept) = (None, None, String::new());
+    let mut chars = conn.char_indices().peekable();
+    while let Some(&(start, c)) = chars.peek() {
+        if c.is_whitespace() {
+            chars.next();
+            continue;
+        }
+        // One `key = value` item, where the value may be quoted with backslash escapes.
+        let mut key_end = start;
+        while let Some(&(i, c)) = chars.peek() {
+            if c == '=' || c.is_whitespace() {
+                key_end = i;
+                break;
+            }
+            key_end = i + c.len_utf8();
+            chars.next();
+        }
+        let key = &conn[start..key_end];
+        while chars
+            .peek()
+            .is_some_and(|(_, c)| c.is_whitespace() || *c == '=')
+        {
+            chars.next();
+        }
+        let mut value = String::new();
+        let mut item_end = conn.len();
+        if chars.peek().is_some_and(|(_, c)| *c == '\'') {
+            chars.next();
+            while let Some((i, c)) = chars.next() {
+                match c {
+                    '\\' => value.extend(chars.next().map(|(_, c)| c)),
+                    '\'' => {
+                        item_end = i + 1;
+                        break;
+                    }
+                    c => value.push(c),
+                }
+            }
+        } else {
+            while let Some(&(i, c)) = chars.peek() {
+                if c.is_whitespace() {
+                    item_end = i;
+                    break;
+                }
+                if c == '\\' {
+                    chars.next();
+                    value.extend(chars.next().map(|(_, c)| c));
+                } else {
+                    value.push(c);
+                    chars.next();
+                }
+            }
+        }
+        match key {
+            "sslmode" => mode = Some(value),
+            "sslrootcert" => root = Some(value),
+            _ => {
+                kept.push_str(&conn[start..item_end]);
+                kept.push(' ');
+            }
+        }
+    }
+    (kept, mode, root)
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = |b: u8| (b as char).to_digit(16).map(|d| d as u8);
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex(bytes[i + 1]), hex(bytes[i + 2]))
+        {
+            out.push(hi << 4 | lo);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Accepts the server certificate without checking the host name (`verify-ca`), or
+/// without checking it at all (`require`, `prefer`). Handshake signatures are always
+/// verified.
+#[derive(Debug)]
+struct LenientVerifier {
+    provider: Arc<CryptoProvider>,
+    /// `Some`: the chain must lead to a trusted root. `None`: any certificate.
+    chain: Option<Arc<WebPkiServerVerifier>>,
+}
+
+impl ServerCertVerifier for LenientVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        server_name: &ServerName<'_>,
+        ocsp_response: &[u8],
+        now: UnixTime,
+    ) -> std::result::Result<ServerCertVerified, rustls::Error> {
+        let Some(chain) = &self.chain else {
+            return Ok(ServerCertVerified::assertion());
+        };
+        match chain.verify_server_cert(end_entity, intermediates, server_name, ocsp_response, now) {
+            // The chain is good; only the name differs, which verify-ca does not check.
+            Err(rustls::Error::InvalidCertificate(
+                CertificateError::NotValidForName | CertificateError::NotValidForNameContext { .. },
+            )) => Ok(ServerCertVerified::assertion()),
+            other => other,
+        }
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+        verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+        verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+/// Loads the trusted roots: the given PEM bundle, or the system store (falling back to
+/// the bundled Mozilla roots when the system has none, as in a minimal container).
+fn load_roots(root_cert: Option<&PathBuf>) -> Result<RootCertStore> {
+    let mut roots = RootCertStore::empty();
+    match root_cert {
+        Some(path) => {
+            let certs = CertificateDer::pem_file_iter(path)
+                .and_then(|iter| iter.collect::<std::result::Result<Vec<_>, _>>())
+                .map_err(|e| {
+                    Error::invalid_argument(
+                        "sslrootcert",
+                        format_args!("cannot read certificates from {} ({e})", path.display()),
+                    )
+                })?;
+            let (added, _) = roots.add_parsable_certificates(certs);
+            if added == 0 {
+                return Err(Error::invalid_argument(
+                    "sslrootcert",
+                    format_args!("{} contains no usable certificate", path.display()),
+                ));
+            }
+        }
+        None => {
+            let native = rustls_native_certs::load_native_certs();
+            roots.add_parsable_certificates(native.certs);
+            if roots.is_empty() {
+                roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+            }
+        }
+    }
+    Ok(roots)
+}
+
+/// The TLS crypto provider.
+///
+/// ring keeps the build down to a C compiler and makes static (musl) binaries
+/// straightforward. rustls marks it deprecated only because it has no post-quantum key
+/// exchange; switching to aws-lc-rs is a change to this one function.
+#[allow(deprecated)]
+fn crypto_provider() -> Arc<CryptoProvider> {
+    Arc::new(rustls::crypto::ring::default_provider())
+}
+
+fn tls_config(tls: TlsMode, root_cert: Option<&PathBuf>) -> Result<ClientConfig> {
+    let provider = crypto_provider();
+    let failed = |e: rustls::Error| connection_failed(format_args!("TLS setup failed ({e})"));
+    let builder = ClientConfig::builder_with_provider(provider.clone())
+        .with_safe_default_protocol_versions()
+        .map_err(failed)?;
+    let config = match tls {
+        TlsMode::VerifyFull => builder
+            .with_root_certificates(load_roots(root_cert)?)
+            .with_no_client_auth(),
+        TlsMode::VerifyCa => {
+            let chain = WebPkiServerVerifier::builder_with_provider(
+                Arc::new(load_roots(root_cert)?),
+                provider.clone(),
+            )
+            .build()
+            .map_err(|e| connection_failed(format_args!("TLS setup failed ({e})")))?;
+            builder
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(LenientVerifier {
+                    provider,
+                    chain: Some(chain),
+                }))
+                .with_no_client_auth()
+        }
+        TlsMode::Disable | TlsMode::Prefer | TlsMode::Require => builder
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(LenientVerifier {
+                provider,
+                chain: None,
+            }))
+            .with_no_client_auth(),
+    };
+    Ok(config)
+}
+
+/// A pool of connections to one JennyDB database. Cheap to clone; safe to share.
+#[derive(Clone)]
+pub struct Store {
+    pub(crate) pool: Pool,
+    pub(crate) tls: TlsMode,
+    pub(crate) local: bool,
+}
+
+impl Store {
+    /// Connects to the database named by a Postgres connection string and checks that
+    /// it is reachable. Does not require the schema to exist; see [`Store::init`] and
+    /// [`Store::ensure_ready`].
+    pub async fn connect(conn: &str) -> Result<Store> {
+        Store::connect_spec(ConnSpec::parse(conn)?).await
+    }
+
+    pub(crate) async fn connect_spec(spec: ConnSpec) -> Result<Store> {
+        let connector = MakeRustlsConnect::new(tls_config(spec.tls, spec.root_cert.as_ref())?);
+        let local = spec.config.get_hosts().iter().all(|host| match host {
+            tokio_postgres::config::Host::Tcp(name) => {
+                matches!(name.as_str(), "localhost" | "127.0.0.1" | "::1")
+            }
+            #[allow(unreachable_patterns)] // Unix sockets exist only on Unix targets
+            _ => true,
+        });
+        let manager = Manager::from_config(
+            spec.config,
+            connector,
+            ManagerConfig {
+                recycling_method: RecyclingMethod::Fast,
+            },
+        );
+        let pool = Pool::builder(manager)
+            .max_size(POOL_SIZE)
+            .build()
+            .map_err(|e| {
+                connection_failed(format_args!("cannot build the connection pool ({e})"))
+            })?;
+        let store = Store {
+            pool,
+            tls: spec.tls,
+            local,
+        };
+        drop(store.client().await?); // fail now, not on first use
+        Ok(store)
+    }
+
+    /// A connection from the pool.
+    pub(crate) async fn client(&self) -> Result<deadpool_postgres::Object> {
+        self.pool.get().await.map_err(|e| from_pool(&e))
+    }
+
+    /// The TLS mode this store was asked to use.
+    pub fn tls_mode(&self) -> TlsMode {
+        self.tls
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use jennydb_core::ErrorCode;
+    use tokio_postgres::config::Host;
+
+    #[test]
+    fn url_form() {
+        let spec = ConnSpec::parse(
+            "postgresql://agent:s3cret@db.internal:6432/research?sslmode=verify-full&sslrootcert=%2Fetc%2Frds%20ca.pem&application_name=x",
+        )
+        .unwrap();
+        assert_eq!(spec.tls, TlsMode::VerifyFull);
+        assert_eq!(spec.root_cert, Some(PathBuf::from("/etc/rds ca.pem")));
+        assert_eq!(spec.config.get_user(), Some("agent"));
+        assert_eq!(spec.config.get_dbname(), Some("research"));
+        assert_eq!(spec.config.get_hosts(), [Host::Tcp("db.internal".into())]);
+        assert_eq!(spec.config.get_ports(), [6432]);
+        assert_eq!(spec.config.get_application_name(), Some("x"));
+        assert_eq!(spec.config.get_ssl_mode(), SslMode::Require);
+    }
+
+    #[test]
+    fn defaults() {
+        let spec = ConnSpec::parse("postgres://u@localhost/db").unwrap();
+        assert_eq!(spec.tls, TlsMode::Prefer);
+        assert_eq!(spec.root_cert, None);
+        assert_eq!(spec.config.get_ssl_mode(), SslMode::Prefer);
+        assert_eq!(spec.config.get_application_name(), Some("jennydb"));
+        assert_eq!(spec.config.get_connect_timeout(), Some(&CONNECT_TIMEOUT));
+        let off = ConnSpec::parse("postgres://u@localhost/db?sslmode=disable").unwrap();
+        assert_eq!(off.config.get_ssl_mode(), SslMode::Disable);
+    }
+
+    #[test]
+    fn keyword_form() {
+        let spec = ConnSpec::parse(
+            "host=/var/run/postgresql user=agent sslmode = verify-ca dbname='my db' sslrootcert='/etc/it\\'s ca.pem' password='p w'",
+        )
+        .unwrap();
+        assert_eq!(spec.tls, TlsMode::VerifyCa);
+        assert_eq!(spec.root_cert, Some(PathBuf::from("/etc/it's ca.pem")));
+        assert_eq!(spec.config.get_user(), Some("agent"));
+        assert_eq!(spec.config.get_dbname(), Some("my db"));
+        assert_eq!(spec.config.get_password(), Some(&b"p w"[..]));
+    }
+
+    #[test]
+    fn sslmode_values() {
+        for (value, mode) in [
+            ("disable", TlsMode::Disable),
+            ("allow", TlsMode::Prefer),
+            ("prefer", TlsMode::Prefer),
+            ("require", TlsMode::Require),
+            ("verify-ca", TlsMode::VerifyCa),
+            ("verify-full", TlsMode::VerifyFull),
+        ] {
+            let spec = ConnSpec::parse(&format!("postgres://u@h/db?sslmode={value}")).unwrap();
+            assert_eq!(spec.tls, mode);
+            if value != "allow" {
+                assert_eq!(mode.as_str(), value);
+            }
+        }
+        let e = ConnSpec::parse("postgres://u@h/db?sslmode=verify_full").unwrap_err();
+        assert_eq!(e.code, ErrorCode::InvalidArgument);
+    }
+
+    #[test]
+    fn errors_never_contain_the_password() {
+        for conn in [
+            "postgresql://agent:hunter2secret@host:notaport/db",
+            "postgresql://agent:hunter2secret@host/db?nonsense=1",
+            "host=h user=u password=hunter2secret bogus_option=1",
+            "postgresql://agent:hunter2secret@host/db?sslmode=bogus",
+        ] {
+            let e = ConnSpec::parse(conn).unwrap_err();
+            let shown = format!("{e} {e:?}");
+            assert!(!shown.contains("hunter2secret"), "{shown}");
+        }
+    }
+
+    #[test]
+    fn missing_root_cert_file_is_reported() {
+        let e = load_roots(Some(&PathBuf::from("/nonexistent/ca.pem"))).unwrap_err();
+        assert_eq!(e.code, ErrorCode::InvalidArgument);
+        assert!(e.hint.starts_with("Field sslrootcert:"));
+    }
+
+    // ---- TLS verification, against a real TLS server in this process -----------------
+
+    use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, IsCa, KeyPair};
+    use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    struct TestCa {
+        issuer: CertifiedIssuer<'static, KeyPair>,
+        pem_path: PathBuf,
+    }
+
+    fn new_ca(name: &str) -> TestCa {
+        let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
+        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, name);
+        let issuer = CertifiedIssuer::self_signed(params, KeyPair::generate().unwrap()).unwrap();
+        let pem_path = std::env::temp_dir().join(format!(
+            "jennydb-test-ca-{}-{}-{name}.pem",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::write(&pem_path, issuer.pem()).unwrap();
+        TestCa { issuer, pem_path }
+    }
+
+    /// Starts a TLS server whose certificate is issued by `ca` for the name "localhost".
+    /// Returns its port. It answers every successful handshake with "ok".
+    async fn tls_server(ca: &TestCa) -> u16 {
+        let key = KeyPair::generate().unwrap();
+        let params = CertificateParams::new(vec!["localhost".to_owned()]).unwrap();
+        let cert = params.signed_by(&key, &ca.issuer).unwrap();
+        let config = rustls::ServerConfig::builder_with_provider(crypto_provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![cert.der().clone()],
+                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der())),
+            )
+            .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    if let Ok(mut tls) = acceptor.accept(socket).await {
+                        let _ = tls.write_all(b"ok").await;
+                        let _ = tls.shutdown().await;
+                    }
+                });
+            }
+        });
+        port
+    }
+
+    /// Whether a client configured for `mode` completes a handshake with the server,
+    /// believing it is talking to `name`.
+    async fn handshake(port: u16, mode: TlsMode, roots: &TestCa, name: &str) -> bool {
+        let config = tls_config(mode, Some(&roots.pem_path)).unwrap();
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
+        let socket = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        let name = ServerName::try_from(name.to_owned()).unwrap();
+        match connector.connect(name, socket).await {
+            Ok(mut tls) => {
+                let mut reply = Vec::new();
+                tls.read_to_end(&mut reply).await.is_ok() && reply == b"ok"
+            }
+            Err(_) => false,
+        }
+    }
+
+    #[tokio::test]
+    async fn sslmode_decides_what_is_verified() {
+        let trusted = new_ca("trusted");
+        let other = new_ca("other");
+        let port = tls_server(&trusted).await;
+
+        // (mode, right CA + right name, right CA + wrong name, wrong CA)
+        let expectations = [
+            (TlsMode::Prefer, true, true, true),
+            (TlsMode::Require, true, true, true),
+            (TlsMode::VerifyCa, true, true, false),
+            (TlsMode::VerifyFull, true, false, false),
+        ];
+        for (mode, right, wrong_name, wrong_ca) in expectations {
+            assert_eq!(
+                handshake(port, mode, &trusted, "localhost").await,
+                right,
+                "{mode:?}: trusted CA, right name"
+            );
+            assert_eq!(
+                handshake(port, mode, &trusted, "db.example.com").await,
+                wrong_name,
+                "{mode:?}: trusted CA, wrong name"
+            );
+            assert_eq!(
+                handshake(port, mode, &trusted, "127.0.0.1").await,
+                wrong_name,
+                "{mode:?}: trusted CA, IP address not in the certificate"
+            );
+            assert_eq!(
+                handshake(port, mode, &other, "localhost").await,
+                wrong_ca,
+                "{mode:?}: untrusted CA"
+            );
+        }
+        for ca in [trusted, other] {
+            let _ = std::fs::remove_file(ca.pem_path);
+        }
+    }
+
+    #[tokio::test]
+    async fn verify_modes_reject_an_expired_certificate() {
+        let ca = new_ca("trusted");
+        let key = KeyPair::generate().unwrap();
+        let mut params = CertificateParams::new(vec!["localhost".to_owned()]).unwrap();
+        params.not_before = rcgen::date_time_ymd(2020, 1, 1);
+        params.not_after = rcgen::date_time_ymd(2020, 12, 31);
+        let cert = params.signed_by(&key, &ca.issuer).unwrap();
+        let config = rustls::ServerConfig::builder_with_provider(crypto_provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![cert.der().clone()],
+                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der())),
+            )
+            .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                if let Ok(mut tls) = acceptor.accept(socket).await {
+                    let _ = tls.write_all(b"ok").await;
+                    let _ = tls.shutdown().await;
+                }
+            }
+        });
+        // verify-ca forgives a name mismatch only; an expired certificate still fails.
+        assert!(!handshake(port, TlsMode::VerifyCa, &ca, "localhost").await);
+        assert!(!handshake(port, TlsMode::VerifyCa, &ca, "db.example.com").await);
+        assert!(!handshake(port, TlsMode::VerifyFull, &ca, "localhost").await);
+        assert!(handshake(port, TlsMode::Require, &ca, "localhost").await);
+        let _ = std::fs::remove_file(ca.pem_path);
+    }
+
+    #[test]
+    fn tls_configs_build_for_every_mode() {
+        for mode in [
+            TlsMode::Disable,
+            TlsMode::Prefer,
+            TlsMode::Require,
+            TlsMode::VerifyCa,
+            TlsMode::VerifyFull,
+        ] {
+            tls_config(mode, None).unwrap();
+        }
+    }
+}

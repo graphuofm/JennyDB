@@ -1,0 +1,40 @@
+{
+  "name": "node_nfc",
+  "description": "Chinese text and combining characters. The attrs input is decomposed (e + U+0301, Hangul jamo, c + U+0327) and is stored in NFC; the content is bytes and is not normalized.",
+  "format_version": 1,
+  "kind": "node",
+  "input": {
+    "kind": "note",
+    "content": {
+      "utf8": "\u5f15\u7406\uff1acafe\u0301 \u7684\u8bc1\u660e"
+    },
+    "content_type": "text/plain",
+    "attrs": "{\"\u6807\u9898\": \"\u5f15\u7406 e\u0301 \u1112\u1161\u11ab\", \"fac\u0327ade\": \"cafe\u0301\", \"\u4f5c\u8005\": \"\u4e01\"}"
+  },
+  "expected": {
+    "id": "c98fe250d230085aa25048392d9f67e8c6edd60546a7b9855446c24be46c5dd5",
+    "body_hex": "a400646e6f74650182015820fa0b51673feae0ab4067b712268ac506354a1b2c1661a4a5ff67d44340e58814026a746578742f706c61696e04783b7b226661c3a7616465223a22636166c3a9222c22e4bd9ce88085223a22e4b881222c22e6a087e9a298223a22e5bc95e7908620c3a920ed959c227d",
+    "refs": [
+      "fa0b51673feae0ab4067b712268ac506354a1b2c1661a4a5ff67d44340e58814"
+    ],
+    "objects": [
+      {
+        "type": "chunk",
+        "id": "fa0b51673feae0ab4067b712268ac506354a1b2c1661a4a5ff67d44340e58814",
+        "len": 25,
+        "body_hex": "e5bc95e79086efbc9a63616665cc8120e79a84e8af81e6988e"
+      },
+      {
+        "type": "node",
+        "id": "c98fe250d230085aa25048392d9f67e8c6edd60546a7b9855446c24be46c5dd5",
+        "len": 118,
+        "body_hex": "a400646e6f74650182015820fa0b51673feae0ab4067b712268ac506354a1b2c1661a4a5ff67d44340e58814026a746578742f706c61696e04783b7b226661c3a7616465223a22636166c3a9222c22e4bd9ce88085223a22e4b881222c22e6a087e9a298223a22e5bc95e7908620c3a920ed959c227d"
+      }
+    ],
+    "read_back": {
+      "len": 25,
+      "blake3": "e8978dab512043277ab767e81b990c2a03a271309161495f5ca519339684ac5f",
+      "hex": "e5bc95e79086efbc9a63616665cc8120e79a84e8af81e6988e"
+    }
+  }
+}

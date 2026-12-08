@@ -1,0 +1,63 @@
+{
+  "name": "node_json_split_blob",
+  "description": "JSON content with a 131072-byte string: the string is larger than one Chunk, so $jref holds a Blob id.",
+  "format_version": 1,
+  "kind": "node",
+  "input": {
+    "kind": "tool_call",
+    "content": {
+      "concat": [
+        {
+          "utf8": "{\"big\":\""
+        },
+        {
+          "repeat": {
+            "utf8": "0123456789abcdef"
+          },
+          "times": 8192
+        },
+        {
+          "utf8": "\"}"
+        }
+      ]
+    },
+    "content_type": "application/json"
+  },
+  "expected": {
+    "id": "72bb2b06a3fdad769d551682bfd711601fb4d23220beab6a2ab308c96df3c017",
+    "body_hex": "a40069746f6f6c5f63616c6c0182015820b3fee1e58666ff913d6a7bf0c50a9bb6188602507f287a8de2326b936e850d7b02706170706c69636174696f6e2f6a736f6e0301",
+    "refs": [
+      "b3fee1e58666ff913d6a7bf0c50a9bb6188602507f287a8de2326b936e850d7b",
+      "0eda496b2fd9ef96a2d436715081d63c129cd2403e5af85ffba0844c15070335"
+    ],
+    "objects": [
+      {
+        "type": "chunk",
+        "id": "ac335068b0c1e40b2514d189eb46a21767b5fb9875e772da0a91bbe8fe8d9d6d",
+        "len": 65536
+      },
+      {
+        "type": "blob",
+        "id": "0eda496b2fd9ef96a2d436715081d63c129cd2403e5af85ffba0844c15070335",
+        "len": 77,
+        "body_hex": "a2001a0002000001825820ac335068b0c1e40b2514d189eb46a21767b5fb9875e772da0a91bbe8fe8d9d6d5820ac335068b0c1e40b2514d189eb46a21767b5fb9875e772da0a91bbe8fe8d9d6d"
+      },
+      {
+        "type": "chunk",
+        "id": "b3fee1e58666ff913d6a7bf0c50a9bb6188602507f287a8de2326b936e850d7b",
+        "len": 98,
+        "body_hex": "7b22626967223a7b22246a726566223a2230656461343936623266643965663936613264343336373135303831643633633132396364323430336535616638356666626130383434633135303730333335222c22246c656e223a3133313037327d7d"
+      },
+      {
+        "type": "node",
+        "id": "72bb2b06a3fdad769d551682bfd711601fb4d23220beab6a2ab308c96df3c017",
+        "len": 69,
+        "body_hex": "a40069746f6f6c5f63616c6c0182015820b3fee1e58666ff913d6a7bf0c50a9bb6188602507f287a8de2326b936e850d7b02706170706c69636174696f6e2f6a736f6e0301"
+      }
+    ],
+    "read_back": {
+      "len": 131082,
+      "blake3": "4e2ae80f53e92cd4f1b5c8f941c7e991a48e871b3f811b810d3fd153b87073b7"
+    }
+  }
+}

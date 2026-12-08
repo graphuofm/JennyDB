@@ -1,0 +1,3 @@
+# JennyDB docs
+
+User documentation.

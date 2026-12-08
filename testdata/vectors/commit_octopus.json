@@ -1,0 +1,20 @@
+{
+  "name": "commit_octopus",
+  "description": "Three parents given as [first, larger, smaller]: the parents after the first are sorted ascending.",
+  "format_version": 1,
+  "kind": "commit",
+  "input": {
+    "parents": [
+      "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    ],
+    "author": "merge-worker",
+    "created_at": 1765152060000,
+    "generation": 8
+  },
+  "expected": {
+    "id": "55c6b936c378308a1f7c7a159fe7ee53234f49891a868ca7620dadd270527baf",
+    "body_hex": "a400835820cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc5820aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa5820dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd046c6d657267652d776f726b6572061b0000019afb42f2600708"
+  }
+}

@@ -1,0 +1,4 @@
+# Default test database: the one started by `docker compose up -d`.
+# An already exported JENNYDB_TEST_URL wins (force = false).
+[env]
+JENNYDB_TEST_URL = { value = "postgresql://jennydb:jennydb@localhost:5432/jennydb", force = false }

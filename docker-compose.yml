@@ -1,0 +1,20 @@
+# Local Postgres for tests: `docker compose up -d`.
+# Tests read JENNYDB_TEST_URL, which defaults (see .cargo/config.toml) to
+#   postgresql://jennydb:jennydb@localhost:5432/jennydb
+# Other versions / ports:  JENNYDB_PG_VERSION=15 JENNYDB_PG_PORT=5433 docker compose up -d
+services:
+  postgres:
+    image: postgres:${JENNYDB_PG_VERSION:-17}
+    environment:
+      POSTGRES_USER: jennydb
+      POSTGRES_PASSWORD: jennydb
+      POSTGRES_DB: jennydb
+    ports:
+      - "127.0.0.1:${JENNYDB_PG_PORT:-5432}:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U jennydb -d jennydb"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    tmpfs:
+      - /var/lib/postgresql   # throwaway data: test database only

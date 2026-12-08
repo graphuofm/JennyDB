@@ -1,0 +1,25 @@
+{
+  "name": "content_65536",
+  "description": "Exactly 65536 bytes: the largest content stored as a single Chunk.",
+  "format_version": 1,
+  "kind": "content",
+  "input": {
+    "data": {
+      "xof_seed": "jennydb-vector-1",
+      "len": 65536
+    }
+  },
+  "expected": {
+    "ref": {
+      "tag": 1,
+      "id": "99cb20a06bdc8d0c9c415af4440d64e8aa29c36ad99388f77f1893341ea55ef0"
+    },
+    "objects": [
+      {
+        "type": "chunk",
+        "id": "99cb20a06bdc8d0c9c415af4440d64e8aa29c36ad99388f77f1893341ea55ef0",
+        "len": 65536
+      }
+    ]
+  }
+}

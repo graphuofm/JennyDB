@@ -1,0 +1,16 @@
+{
+  "name": "commit_root",
+  "description": "The root commit. Its id is the same in every JennyDB instance.",
+  "format_version": 1,
+  "kind": "commit",
+  "input": {
+    "parents": [],
+    "author": "jennydb",
+    "created_at": 0,
+    "generation": 0
+  },
+  "expected": {
+    "id": "a90fb768fac0ec2a1ecf21f9a67a0504678655f69af48d6d8255afc8aec24732",
+    "body_hex": "a4008004676a656e6e79646206000700"
+  }
+}

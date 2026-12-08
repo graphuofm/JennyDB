@@ -1,0 +1,22 @@
+[package]
+name = "jennydb-py"
+description = "PyO3 bindings for JennyDB (the Python package is `jennydb`)."
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+authors = ["Jiacheng Ding", "Xiaofei Zhang"]
+publish = false
+
+# Not a member of the root workspace (see the root Cargo.toml).
+[workspace]
+
+[lib]
+name = "_native"
+crate-type = ["cdylib"]
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[dependencies]
+jennydb-core = { path = "../crates/jennydb-core" }
+pyo3 = { version = "0.30", features = ["abi3-py39"] }

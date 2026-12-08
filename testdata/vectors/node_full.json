@@ -1,0 +1,46 @@
+{
+  "name": "node_full",
+  "description": "A Node with every field present. The attrs are given with spaces and unsorted keys, derived_from unsorted with a duplicate; the JSON content is small, so it is canonicalized (payload_encoding 1) but nothing is moved out.",
+  "format_version": 1,
+  "kind": "node",
+  "input": {
+    "kind": "lemma",
+    "content": {
+      "utf8": "{ \"statement\": \"a + b = b + a\",\n  \"proof\": \"by induction on a\" }"
+    },
+    "content_type": "application/json",
+    "attrs": "{ \"verified\": true, \"statement\": \"add_comm\", \"steps\": 3, \"score\": 0.7 }",
+    "derived_from": [
+      "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    ],
+    "canonical_key": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+  },
+  "expected": {
+    "id": "45be6557323bcd4f50bf614bca04d1242653509957d5b485f81246ccfb3e59d5",
+    "body_hex": "a700656c656d6d610182015820d892d256e49147e45d717909b20351c30c767b6d8e853e7c6dfa83ae0206d03c02706170706c69636174696f6e2f6a736f6e030104783e7b2273636f7265223a302e372c2273746174656d656e74223a226164645f636f6d6d222c227374657073223a332c227665726966696564223a747275657d05825820aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa5820bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb065820cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+    "refs": [
+      "d892d256e49147e45d717909b20351c30c767b6d8e853e7c6dfa83ae0206d03c"
+    ],
+    "objects": [
+      {
+        "type": "chunk",
+        "id": "d892d256e49147e45d717909b20351c30c767b6d8e853e7c6dfa83ae0206d03c",
+        "len": 57,
+        "body_hex": "7b2270726f6f66223a22627920696e64756374696f6e206f6e2061222c2273746174656d656e74223a2261202b2062203d2062202b2061227d"
+      },
+      {
+        "type": "node",
+        "id": "45be6557323bcd4f50bf614bca04d1242653509957d5b485f81246ccfb3e59d5",
+        "len": 235,
+        "body_hex": "a700656c656d6d610182015820d892d256e49147e45d717909b20351c30c767b6d8e853e7c6dfa83ae0206d03c02706170706c69636174696f6e2f6a736f6e030104783e7b2273636f7265223a302e372c2273746174656d656e74223a226164645f636f6d6d222c227374657073223a332c227665726966696564223a747275657d05825820aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa5820bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb065820cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+      }
+    ],
+    "read_back": {
+      "len": 57,
+      "blake3": "a9c1bd7e66fd8d587c87ed409c591fd99a134fb8783b3c2e7cbb36f3a132bdf5",
+      "hex": "7b2270726f6f66223a22627920696e64756374696f6e206f6e2061222c2273746174656d656e74223a2261202b2062203d2062202b2061227d"
+    }
+  }
+}

@@ -1,0 +1,8 @@
+/target
+/python/target
+/python/.venv
+__pycache__/
+*.pyc
+*.so
+/python/dist
+.env

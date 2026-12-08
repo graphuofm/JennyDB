@@ -1,0 +1,20 @@
+{
+  "name": "commit_merge",
+  "description": "A merge commit with two parents. The first parent is the previous head of the target branch and stays first even though it sorts after the second.",
+  "format_version": 1,
+  "kind": "commit",
+  "input": {
+    "parents": [
+      "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    ],
+    "author": "merge-worker",
+    "message": "merge agents/a17/lemma-42 into main",
+    "created_at": 1765152060000,
+    "generation": 7
+  },
+  "expected": {
+    "id": "d676533f53f8880cd0808d58aba40deb1ef7252f0be72c03e33d525839a6af49",
+    "body_hex": "a500825820dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd5820aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa046c6d657267652d776f726b65720578236d65726765206167656e74732f6131372f6c656d6d612d343220696e746f206d61696e061b0000019afb42f2600707"
+  }
+}

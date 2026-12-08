@@ -1,0 +1,39 @@
+{
+  "name": "node_plain_content",
+  "description": "Plain text content. An explicit application/octet-stream is the default and is left out of the body.",
+  "format_version": 1,
+  "kind": "node",
+  "input": {
+    "kind": "note",
+    "content": {
+      "utf8": "plain bytes"
+    },
+    "content_type": "application/octet-stream"
+  },
+  "expected": {
+    "id": "bd287c78f663173ba1c99b48dddb58f1fe5a9a7c582ea51afd11d8cd22d7e9ff",
+    "body_hex": "a200646e6f7465018201582093209ba16641b30ffd5e61f84959f9656d1406899f74ac901d72f5178a913054",
+    "refs": [
+      "93209ba16641b30ffd5e61f84959f9656d1406899f74ac901d72f5178a913054"
+    ],
+    "objects": [
+      {
+        "type": "chunk",
+        "id": "93209ba16641b30ffd5e61f84959f9656d1406899f74ac901d72f5178a913054",
+        "len": 11,
+        "body_hex": "706c61696e206279746573"
+      },
+      {
+        "type": "node",
+        "id": "bd287c78f663173ba1c99b48dddb58f1fe5a9a7c582ea51afd11d8cd22d7e9ff",
+        "len": 44,
+        "body_hex": "a200646e6f7465018201582093209ba16641b30ffd5e61f84959f9656d1406899f74ac901d72f5178a913054"
+      }
+    ],
+    "read_back": {
+      "len": 11,
+      "blake3": "c97a549f65c02940fed61de101f87abf4b149ad5201a04466e0c24cb0e2db2a4",
+      "hex": "706c61696e206279746573"
+    }
+  }
+}

@@ -1,0 +1,43 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+# SPEC-GAP: the PyO3 binding crate (python/) is kept out of the workspace so that
+# `cargo test --workspace` never needs a Python interpreter. It is built with maturin.
+exclude = ["python"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"   # 1.87+ is needed for the patched ctutils (RUSTSEC-2026-0385)
+authors = ["Jiacheng Ding", "Xiaofei Zhang"]
+publish = false   # licence and package names are a human decision (SPEC 13.4)
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.dependencies]
+jennydb-core = { path = "crates/jennydb-core" }
+jennydb-store = { path = "crates/jennydb-store" }
+jennydb-merge = { path = "crates/jennydb-merge" }
+
+blake3 = "1.8"
+ciborium = "0.2.2"
+fastcdc = "=4.0.1"   # frozen: cut points are part of the format (SPEC 4.3)
+hex = "0.4"
+ryu-js = "1.0"
+unicode-normalization = "0.1"
+zstd = "0.14"
+
+clap = { version = "4.6", features = ["derive", "env"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
+tokio-postgres = "0.7"
+deadpool-postgres = "0.15"
+# TLS without OpenSSL, so the static (musl) binaries need no system libraries.
+tokio-postgres-rustls = "0.14"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-native-certs = "0.8"
+webpki-roots = "1"
+
+proptest = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

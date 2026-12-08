@@ -1,0 +1,17 @@
+{
+  "name": "chunk_empty",
+  "description": "The empty Chunk.",
+  "format_version": 1,
+  "kind": "chunk",
+  "input": {
+    "data": {
+      "hex": ""
+    }
+  },
+  "expected": {
+    "type": "chunk",
+    "id": "2022ec9d571ba774cf9e83d0194962f5d1e3aa1a48d486a67e2762a6c7959015",
+    "len": 0,
+    "body_hex": ""
+  }
+}

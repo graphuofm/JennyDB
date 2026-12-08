@@ -1,0 +1,28 @@
+{
+  "name": "node_ordered",
+  "description": "derived_from with ordered = true: the order is kept as given, duplicates included.",
+  "format_version": 1,
+  "kind": "node",
+  "input": {
+    "kind": "proof_step",
+    "derived_from": [
+      "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    ],
+    "ordered": true
+  },
+  "expected": {
+    "id": "f1f34ae9a49872c22fd190d08b9a8ec138992b4ff041b8265091606a5e25c11f",
+    "body_hex": "a2006a70726f6f665f7374657005835820bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb5820aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa5820bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "refs": [],
+    "objects": [
+      {
+        "type": "node",
+        "id": "f1f34ae9a49872c22fd190d08b9a8ec138992b4ff041b8265091606a5e25c11f",
+        "len": 117,
+        "body_hex": "a2006a70726f6f665f7374657005835820bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb5820aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa5820bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+      }
+    ]
+  }
+}

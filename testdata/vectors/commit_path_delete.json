@@ -1,0 +1,33 @@
+{
+  "name": "commit_path_delete",
+  "description": "Named-entry changes including a deletion (null) and a path with Chinese and a decomposed character, which is stored in NFC. Paths sort by their UTF-8 bytes.",
+  "format_version": 1,
+  "kind": "commit",
+  "input": {
+    "parents": [
+      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    ],
+    "paths": [
+      [
+        "\u8ba1\u5212/cafe\u0301",
+        null
+      ],
+      [
+        "plan/old",
+        null
+      ],
+      [
+        "plan/current",
+        "1111111111111111111111111111111111111111111111111111111111111111"
+      ]
+    ],
+    "author": "agent-b3",
+    "message": "drop the old plan",
+    "created_at": 1765152120000,
+    "generation": 3
+  },
+  "expected": {
+    "id": "c7da02ac8893c92e9d56eeea2c8583c1e1dd64342f2a968e5f3ead00f322ece3",
+    "body_hex": "a600815820aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa0383826c706c616e2f63757272656e74582011111111111111111111111111111111111111111111111111111111111111118268706c616e2f6f6c64f6826ce8aea1e588922f636166c3a9f604686167656e742d6233057164726f7020746865206f6c6420706c616e061b0000019afb43dcc00703"
+  }
+}

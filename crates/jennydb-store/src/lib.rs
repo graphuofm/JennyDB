@@ -1,0 +1,30 @@
+//! JennyDB Postgres layer (SPEC sections 5 and 6).
+//!
+//! Everything here talks to the user's own Postgres and nothing else. The SQL is
+//! standard SQL and PL/pgSQL: no extensions, no superuser, runs on Amazon RDS.
+//!
+//! - [`Store::connect`]: connection pool, TLS (`sslmode`, `sslrootcert`)
+//! - [`Store::init`]: migrations, root commit, protected `main` (SPEC 5.3)
+//! - [`Store::doctor`]: health checks with concrete fixes
+//! - [`coord`]: task leases and the shared key-value store (SPEC 6.7)
+//! - [`error`]: Postgres error codes mapped to the codes of SPEC section 10
+
+mod conn;
+pub mod coord;
+mod doctor;
+pub mod error;
+mod migrate;
+#[cfg(feature = "testing")]
+pub mod testing;
+
+pub use conn::{Store, TlsMode};
+pub use coord::Lease;
+pub use doctor::{AuditVerification, Check, CheckStatus, DoctorReport};
+pub use jennydb_core as core;
+pub use migrate::{
+    InitOptions, InitReport, MIGRATIONS, Migration, ROLES_MIGRATION, SCHEMA_VERSION_MAX,
+    SCHEMA_VERSION_MIN, SchemaStatus,
+};
+
+/// The result type of every store operation: errors carry a code, a message and a hint.
+pub type Result<T> = std::result::Result<T, jennydb_core::Error>;

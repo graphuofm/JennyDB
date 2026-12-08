@@ -1,0 +1,17 @@
+{
+  "name": "chunk_hello",
+  "description": "The Chunk holding the five bytes 'hello'.",
+  "format_version": 1,
+  "kind": "chunk",
+  "input": {
+    "data": {
+      "utf8": "hello"
+    }
+  },
+  "expected": {
+    "type": "chunk",
+    "id": "2cba7a74c736881490175f5742210913d9c239a69f9ade17d79fcc2f88a6ed6b",
+    "len": 5,
+    "body_hex": "68656c6c6f"
+  }
+}
