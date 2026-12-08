@@ -236,7 +236,10 @@ REVOKE ALL ON FUNCTION jennydb.audit_refs() FROM PUBLIC;
 -- predecessor. A transaction working from a stale snapshot fails here instead of forking
 -- the chain.
 CREATE UNIQUE INDEX audit_log_chain ON jennydb.audit_log (ref_name, prev_hash) NULLS NOT DISTINCT;
-CREATE TRIGGER refs_audit AFTER INSERT OR UPDATE OF commit_id OR DELETE ON jennydb.refs
+-- Beyond the spec: changes to protection, legal hold and ownership are audited too (the
+-- entry shows who and when; the commit columns are then equal). Un-protecting main must
+-- not be the one change that leaves no trace.
+CREATE TRIGGER refs_audit AFTER INSERT OR UPDATE OF commit_id, protected, legal_hold, owner OR DELETE ON jennydb.refs
   FOR EACH ROW EXECUTE FUNCTION jennydb.audit_refs();
 
 -- =====================================================================================

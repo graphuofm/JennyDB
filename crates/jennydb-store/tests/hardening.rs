@@ -446,6 +446,35 @@ async fn the_merger_moves_main_but_cannot_change_who_owns_what() {
 }
 
 #[tokio::test]
+async fn changes_to_protection_and_ownership_are_audited() {
+    let Some(w) = world().await else { return };
+    let count = || async {
+        w.db.query("SELECT count(*) FROM jennydb.audit_log WHERE ref_name = 'main'")
+            .await[0]
+            .get::<_, i64>(0)
+    };
+    assert_eq!(count().await, 1);
+    w.db.admin_sql("UPDATE jennydb.refs SET protected = false WHERE name = 'main'")
+        .await;
+    w.db.admin_sql("UPDATE jennydb.refs SET legal_hold = true WHERE name = 'main'")
+        .await;
+    w.db.admin_sql(&format!(
+        "UPDATE jennydb.refs SET owner = '{}' WHERE name = 'main'",
+        w.alice
+    ))
+    .await;
+    assert_eq!(count().await, 4, "each change left an entry");
+    // An expiry change is routine and is not audited.
+    w.db.admin_sql(
+        "UPDATE jennydb.refs SET expires_at = now() + interval '1 day' WHERE name = 'main'",
+    )
+    .await;
+    assert_eq!(count().await, 4);
+    assert!(w.admin.verify_audit_log().await.unwrap().intact());
+    w.db.drop().await;
+}
+
+#[tokio::test]
 async fn hardening_also_holds_without_roles() {
     // --no-roles: no grants or row security, but the triggers still protect history.
     let Some(db) = TestDb::create().await else {
