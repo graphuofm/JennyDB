@@ -1,0 +1,37 @@
+[package]
+name = "jennydb-fuzz"
+description = "Fuzz targets for the JennyDB decoders (cargo-fuzz)."
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# Not a member of the root workspace: built only by `cargo +nightly fuzz`.
+[workspace]
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+jennydb-core = { path = "../crates/jennydb-core" }
+libfuzzer-sys = "0.4"
+
+[[bin]]
+name = "decode_object"
+path = "fuzz_targets/decode_object.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "load_object"
+path = "fuzz_targets/load_object.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "json_content"
+path = "fuzz_targets/json_content.rs"
+test = false
+doc = false
+bench = false

@@ -198,6 +198,10 @@ cargo fmt --check && cargo clippy --workspace --all-targets -- -D warnings
 Tests run against a real Postgres and fail if it is not reachable. Set
 `JENNYDB_TEST_URL` to use another server; set `JENNYDB_SKIP_PG=1` to skip them.
 
+The decoders read what other agents wrote, so they are fuzzed as well (needs a nightly
+toolchain and `cargo-fuzz`): `cargo +nightly fuzz run decode_object`, `load_object`,
+`json_content`.
+
 The Python tests use the same server:
 
 ```sh
