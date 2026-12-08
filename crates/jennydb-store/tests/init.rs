@@ -24,8 +24,8 @@ async fn init_twice_is_fine_and_the_root_commit_is_the_vector() {
     let store = db.store().await;
 
     let first = store.init(InitOptions::default()).await.unwrap();
-    assert_eq!(first.applied, vec![1, 2]);
-    assert_eq!(first.schema_versions, vec![1, 2]);
+    assert_eq!(first.applied, vec![1, 2, 3]);
+    assert_eq!(first.schema_versions, vec![1, 2, 3]);
     assert!(first.roles);
     assert_eq!(first.root_commit, ROOT_ID);
     assert_eq!(Commit::root().id().unwrap().to_hex(), ROOT_ID);
@@ -96,7 +96,7 @@ async fn no_roles_then_roles() {
     let store = db.store().await;
 
     let report = store.init(InitOptions { no_roles: true }).await.unwrap();
-    assert_eq!(report.applied, vec![1]);
+    assert_eq!(report.applied, vec![1, 3]);
     assert!(!report.roles);
     store.ensure_ready().await.unwrap();
     let rls: bool = db
@@ -146,7 +146,7 @@ async fn concurrent_inits_do_not_collide() {
         applied.extend(task.await.unwrap().unwrap().applied);
     }
     applied.sort();
-    assert_eq!(applied, vec![1, 2], "each migration ran exactly once");
+    assert_eq!(applied, vec![1, 2, 3], "each migration ran exactly once");
     db.drop().await;
 }
 
@@ -158,7 +158,7 @@ async fn a_second_database_on_the_same_server_initializes() {
     };
     for db in [&a, &b] {
         let report = db.store().await.init(InitOptions::default()).await.unwrap();
-        assert_eq!(report.applied, vec![1, 2]);
+        assert_eq!(report.applied, vec![1, 2, 3]);
     }
     a.drop().await;
     b.drop().await;
@@ -181,7 +181,7 @@ async fn init_works_without_superuser() {
     assert!(!is_super);
 
     let report = store.init(InitOptions::default()).await.unwrap();
-    assert_eq!(report.applied, vec![1, 2]);
+    assert_eq!(report.applied, vec![1, 2, 3]);
     let doctor = store.doctor().await.unwrap();
     assert!(doctor.healthy(), "{:?}", doctor.checks);
     // The installer owns the tables, so doctor points out that it bypasses RLS.

@@ -1,0 +1,572 @@
+//! Reads: resolving names and ids, listing what a branch shows, history, differences,
+//! provenance and statistics (SPEC 6.3, section 7).
+//!
+//! The logic lives in the SQL functions of `migrations/0003_functions.sql`, so that
+//! people and agents writing SQL get exactly the same answers as the SDK.
+
+use std::collections::HashMap;
+
+use jennydb_core::content::{Blob, verify_object};
+use jennydb_core::{Error, ErrorCode, ObjectId, ObjectType};
+
+use crate::branch::{CommitInfo, DEFAULT_PAGE, MAX_PAGE, Page};
+use crate::error::{from_pg, internal};
+use crate::{Result, Store};
+
+/// Characters of content shown as a preview.
+pub const PREVIEW_CHARS: usize = 500;
+/// Shortest id prefix accepted in place of a full id.
+pub const MIN_ID_PREFIX: usize = 8;
+
+/// A Node as listings show it: metadata and a short preview, not the content.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NodeInfo {
+    pub id: ObjectId,
+    pub kind: String,
+    pub content_type: String,
+    /// Size in bytes of what reading the content returns; `None` without content.
+    pub size: Option<u64>,
+    /// The attrs as JSON text (`{}` when there are none).
+    pub attrs: String,
+    pub derived_from: Vec<ObjectId>,
+    pub canonical_key: Option<ObjectId>,
+    /// The first characters of the content, when it is text. Filled by listings and by
+    /// [`Store::node_info`]; `None` for binary content or no content.
+    pub preview: Option<String>,
+    /// When the Node was first written, Unix milliseconds.
+    pub created_at_ms: i64,
+}
+
+/// What differs between two refs.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Diff {
+    pub only_in_a: Vec<ObjectId>,
+    pub only_in_b: Vec<ObjectId>,
+    /// `(path, node on a, node on b)`; `None` means the path is not set on that side.
+    pub path_changes: Vec<(String, Option<ObjectId>, Option<ObjectId>)>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Stats {
+    pub produced_bytes: u64,
+    pub stored_bytes: u64,
+    /// `produced_bytes / stored_bytes`; `None` when nothing is stored.
+    pub dedup_ratio: Option<f64>,
+    pub objects: u64,
+    pub nodes: u64,
+    pub commits: u64,
+    pub refs: u64,
+}
+
+/// Filters for [`Store::nodes`].
+#[derive(Debug, Clone, Default)]
+pub struct NodeFilter<'a> {
+    pub kind: Option<&'a str>,
+    /// A JSON object; a Node matches when its attrs contain it (`{"verified": true}`).
+    pub where_attrs: Option<&'a str>,
+}
+
+fn ambiguous(what: &str, prefix: &str, candidates: &[ObjectId]) -> Error {
+    let list: Vec<String> = candidates.iter().map(|c| c.to_hex()).collect();
+    Error::new(
+        ErrorCode::AmbiguousId,
+        format!("The {what} id prefix '{prefix}' matches more than one {what}."),
+        format!("Use a longer id. Candidates: {}.", list.join(", ")),
+    )
+}
+
+/// Whether `s` can be an id or id prefix: 8 to 64 hex digits (either case).
+fn id_prefix(s: &str) -> Option<String> {
+    let ok = (MIN_ID_PREFIX..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_hexdigit());
+    ok.then(|| s.to_ascii_lowercase())
+}
+
+fn id_from(bytes: &[u8]) -> Result<ObjectId> {
+    ObjectId::from_slice(bytes).ok_or_else(|| internal("an id in the database is not 32 bytes"))
+}
+
+const NODE_COLUMNS: &str = "n.id::bytea, n.kind, n.content_type, n.payload_size, n.attrs::text, \
+     n.canonical_key::bytea, (extract(epoch FROM n.created_at) * 1000000)::bigint, \
+     ARRAY(SELECT p.parent::bytea FROM jennydb.node_parents p WHERE p.child = n.id ORDER BY p.ord), \
+     n.payload_tag, n.payload_id::bytea";
+
+/// A row of NODE_COLUMNS, plus what is needed to fetch a preview.
+struct NodeRow {
+    info: NodeInfo,
+    created_micros: i64,
+    payload: Option<(i16, ObjectId)>,
+}
+
+fn node_from(row: &tokio_postgres::Row) -> Result<NodeRow> {
+    let created_micros: i64 = row.get(6);
+    let parents: Vec<Vec<u8>> = row.get(7);
+    let payload = match (row.get::<_, Option<i16>>(8), row.get::<_, Option<&[u8]>>(9)) {
+        (Some(tag), Some(id)) => Some((tag, id_from(id)?)),
+        _ => None,
+    };
+    Ok(NodeRow {
+        info: NodeInfo {
+            id: id_from(row.get(0))?,
+            kind: row.get(1),
+            content_type: row.get(2),
+            size: row.get::<_, Option<i64>>(3).map(|n| n.max(0) as u64),
+            attrs: row.get(4),
+            derived_from: parents.iter().map(|p| id_from(p)).collect::<Result<_>>()?,
+            canonical_key: row.get::<_, Option<&[u8]>>(5).map(id_from).transpose()?,
+            preview: None,
+            created_at_ms: created_micros.div_euclid(1000),
+        },
+        created_micros,
+        payload,
+    })
+}
+
+/// The first [`PREVIEW_CHARS`] characters of `bytes` if they are text.
+fn preview_of(bytes: &[u8]) -> Option<String> {
+    // Enough bytes for 500 characters of any script; cut at a character boundary.
+    let head = &bytes[..bytes.len().min(PREVIEW_CHARS * 4)];
+    let text = match std::str::from_utf8(head) {
+        Ok(text) => text,
+        // Cut in the middle of a character: keep what is valid, if that is nearly all.
+        Err(e) if head.len() - e.valid_up_to() < 4 && e.error_len().is_none() => {
+            std::str::from_utf8(&head[..e.valid_up_to()]).ok()?
+        }
+        Err(_) => return None,
+    };
+    if text
+        .chars()
+        .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+    {
+        return None; // binary data that happens to be valid UTF-8
+    }
+    Some(text.chars().take(PREVIEW_CHARS).collect())
+}
+
+impl Store {
+    /// Resolves a branch or tag name, or a commit id (64 hex digits or a prefix of at
+    /// least 8), to a commit id.
+    pub async fn resolve_commit(&self, ref_or_id: &str) -> Result<ObjectId> {
+        let client = self.client().await?;
+        let pg = |e: tokio_postgres::Error| from_pg(&e);
+        let by_name = client
+            .query_opt(
+                "SELECT commit_id::bytea FROM jennydb.refs WHERE name = $1",
+                &[&ref_or_id],
+            )
+            .await
+            .map_err(pg)?;
+        if let Some(row) = by_name {
+            return id_from(row.get(0));
+        }
+        let Some(prefix) = id_prefix(ref_or_id) else {
+            return Err(Error::new(
+                ErrorCode::RefNotFound,
+                format!("There is no branch or tag '{ref_or_id}'."),
+                "Create it with jennydb_branch, or list branches with jennydb_status.",
+            ));
+        };
+        let found = self.by_prefix(&client, "commits", &prefix).await?;
+        match found.as_slice() {
+            [] => Err(Error::new(
+                ErrorCode::CommitNotFound,
+                format!("There is no commit {ref_or_id}."),
+                "Check the id with jennydb_log.",
+            )),
+            [one] => Ok(*one),
+            many => Err(ambiguous("commit", ref_or_id, many)),
+        }
+    }
+
+    /// Resolves a Node id (64 hex digits or a prefix of at least 8).
+    pub async fn resolve_node(&self, id_or_prefix: &str) -> Result<ObjectId> {
+        let not_found = || {
+            Error::new(
+                ErrorCode::NodeNotFound,
+                format!("There is no node {id_or_prefix}."),
+                "Check the id with jennydb_query.",
+            )
+        };
+        let Some(prefix) = id_prefix(id_or_prefix) else {
+            return Err(Error::invalid_argument(
+                "node_id",
+                format_args!("must be {MIN_ID_PREFIX} to 64 hexadecimal digits"),
+            ));
+        };
+        let client = self.client().await?;
+        let found = self.by_prefix(&client, "nodes", &prefix).await?;
+        match found.as_slice() {
+            [] => Err(not_found()),
+            [one] => Ok(*one),
+            many => Err(ambiguous("node", id_or_prefix, many)),
+        }
+    }
+
+    /// Ids in `table` (a fixed name, never user input) that start with `prefix`, at most
+    /// five. A range on the primary key, so it uses the index and has no wildcards.
+    async fn by_prefix(
+        &self,
+        client: &deadpool_postgres::Object,
+        table: &'static str,
+        prefix: &str,
+    ) -> Result<Vec<ObjectId>> {
+        let sql = format!(
+            "SELECT id::bytea FROM jennydb.{table} \
+             WHERE id >= decode(rpad($1, 64, '0'), 'hex') AND id <= decode(rpad($1, 64, 'f'), 'hex') \
+             ORDER BY id LIMIT 5"
+        );
+        let rows = client
+            .query(&sql, &[&prefix])
+            .await
+            .map_err(|e| from_pg(&e))?;
+        rows.iter().map(|r| id_from(r.get(0))).collect()
+    }
+
+    /// The most recent `limit` commits reachable from a ref, newest first.
+    pub async fn log(&self, ref_or_id: &str, limit: usize) -> Result<Vec<CommitInfo>> {
+        let head = self.resolve_commit(ref_or_id).await?;
+        let client = self.client().await?;
+        let rows = client
+            .query(
+                "SELECT id, author, message, generation, \
+                        (extract(epoch FROM created_at) * 1000)::bigint, parents \
+                 FROM jennydb.log($1, $2)",
+                &[&head.to_hex(), &(limit.min(MAX_PAGE * 20) as i32)],
+            )
+            .await
+            .map_err(|e| from_pg(&e))?;
+        rows.iter()
+            .map(|r| {
+                let parents: Vec<Vec<u8>> = r.get(5);
+                Ok(CommitInfo {
+                    id: id_from(r.get(0))?,
+                    parents: parents.iter().map(|p| id_from(p)).collect::<Result<_>>()?,
+                    author: r.get(1),
+                    message: r.get(2),
+                    generation: r.get::<_, i64>(3).max(0) as u64,
+                    created_at_ms: r.get::<_, i64>(4).max(0) as u64,
+                })
+            })
+            .collect()
+    }
+
+    /// The Nodes visible at a ref, newest first, with previews. `cursor` is the
+    /// `next_cursor` of the previous page.
+    pub async fn nodes(
+        &self,
+        ref_or_id: &str,
+        filter: &NodeFilter<'_>,
+        limit: usize,
+        cursor: Option<&str>,
+    ) -> Result<Page<NodeInfo>> {
+        let head = self.resolve_commit(ref_or_id).await?;
+        let limit = if limit == 0 {
+            DEFAULT_PAGE
+        } else {
+            limit.min(MAX_PAGE)
+        };
+        if let Some(w) = filter.where_attrs
+            && !matches!(
+                jennydb_core::json::parse(w.as_bytes()),
+                Ok(jennydb_core::json::Json::Object(_))
+            )
+        {
+            return Err(Error::invalid_argument(
+                "where",
+                "must be a JSON object, like {\"verified\": true}",
+            ));
+        }
+        // The cursor is "<microseconds>:<node id>" of the last row of the previous page.
+        let after: Option<(i64, ObjectId)> = match cursor {
+            None => None,
+            Some(c) => Some(
+                c.split_once(':')
+                    .and_then(|(t, id)| Some((t.parse().ok()?, ObjectId::from_hex(id)?)))
+                    .ok_or_else(|| {
+                        Error::invalid_argument(
+                            "cursor",
+                            "is not a cursor returned by this listing",
+                        )
+                    })?,
+            ),
+        };
+        let (after_time, after_id) = match &after {
+            Some((t, id)) => (Some(*t), Some(id.as_bytes().as_slice())),
+            None => (None, None),
+        };
+        let sql = format!(
+            "SELECT {NODE_COLUMNS} FROM jennydb.nodes_at($1) n \
+             WHERE ($2::text IS NULL OR n.kind = $2) \
+               AND ($3::text IS NULL OR n.attrs @> $3::text::jsonb) \
+               AND ($4::bigint IS NULL OR (n.created_at, n.id::bytea) \
+                    < ('epoch'::timestamptz + $4::bigint * interval '1 microsecond', $5::bytea)) \
+             ORDER BY n.created_at DESC, n.id::bytea DESC LIMIT $6"
+        );
+        let rows = {
+            let client = self.client().await?;
+            client
+                .query(
+                    &sql,
+                    &[
+                        &head.to_hex(),
+                        &filter.kind,
+                        &filter.where_attrs,
+                        &after_time,
+                        &after_id,
+                        &(limit as i64 + 1),
+                    ],
+                )
+                .await
+                .map_err(|e| from_pg(&e))?
+        };
+        let mut found = rows.iter().map(node_from).collect::<Result<Vec<_>>>()?;
+        let next_cursor = if found.len() > limit {
+            found.truncate(limit);
+            found
+                .last()
+                .map(|r| format!("{}:{}", r.created_micros, r.info.id))
+        } else {
+            None
+        };
+        self.add_previews(&mut found).await?;
+        Ok(Page {
+            items: found.into_iter().map(|r| r.info).collect(),
+            next_cursor,
+        })
+    }
+
+    /// One Node's metadata and preview. `NODE_NOT_FOUND` if there is no such Node.
+    pub async fn node_info(&self, id: &ObjectId) -> Result<NodeInfo> {
+        let mut found = self.node_rows(std::slice::from_ref(id)).await?;
+        if found.is_empty() {
+            return Err(Error::new(
+                ErrorCode::NodeNotFound,
+                format!("There is no node {id}."),
+                "Check the id with jennydb_query.",
+            ));
+        }
+        self.add_previews(&mut found).await?;
+        Ok(found.remove(0).info)
+    }
+
+    async fn node_rows(&self, ids: &[ObjectId]) -> Result<Vec<NodeRow>> {
+        let keys: Vec<&[u8]> = ids.iter().map(|id| id.as_bytes().as_slice()).collect();
+        let sql =
+            format!("SELECT {NODE_COLUMNS} FROM jennydb.nodes n WHERE n.id = ANY($1::bytea[])");
+        let client = self.client().await?;
+        let rows = client
+            .query(&sql, &[&keys])
+            .await
+            .map_err(|e| from_pg(&e))?;
+        rows.iter().map(node_from).collect()
+    }
+
+    /// Fills in the previews: the first characters of each Node's stored content, read
+    /// from its first chunk only. For split JSON this is the stored document, in which a
+    /// long string appears as its `$jref` reference.
+    async fn add_previews(&self, rows: &mut [NodeRow]) -> Result<()> {
+        let client = self.client().await?;
+        let fetch = |ids: Vec<ObjectId>| {
+            let client = &client;
+            async move {
+                let keys: Vec<&[u8]> = ids.iter().map(|id| id.as_bytes().as_slice()).collect();
+                let found = client
+                    .query(
+                        "SELECT id::bytea, kind, codec, raw_size, data FROM jennydb.objects \
+                         WHERE id = ANY($1::bytea[])",
+                        &[&keys],
+                    )
+                    .await
+                    .map_err(|e| from_pg(&e))?;
+                let mut out: HashMap<ObjectId, Vec<u8>> = HashMap::new();
+                for row in found {
+                    let id = id_from(row.get(0))?;
+                    let kind = ObjectType::from_tag(row.get::<_, i16>(1) as u8)
+                        .ok_or_else(|| Error::corrupt(&id, "unknown object kind"))?;
+                    let raw = jennydb_core::compress::load_object(
+                        &id,
+                        kind,
+                        row.get(2),
+                        row.get::<_, i32>(3).max(0) as usize,
+                        row.get(4),
+                    )?;
+                    out.insert(id, raw);
+                }
+                Ok::<_, Error>(out)
+            }
+        };
+        // Chunk payloads directly; for Blob payloads, the manifest first, then chunk one.
+        let first: Vec<ObjectId> = rows.iter().filter_map(|r| r.payload.map(|p| p.1)).collect();
+        let mut have = fetch(first).await?;
+        let mut first_chunk: HashMap<ObjectId, ObjectId> = HashMap::new();
+        for row in rows.iter() {
+            if let Some((2, blob_id)) = row.payload
+                && let Some(body) = have.get(&blob_id)
+            {
+                verify_object(&blob_id, ObjectType::Blob, body)?;
+                if let Some(chunk) = Blob::decode(body)?.chunks.first() {
+                    first_chunk.insert(blob_id, *chunk);
+                }
+            }
+        }
+        let chunks: Vec<ObjectId> = first_chunk
+            .values()
+            .copied()
+            .filter(|c| !have.contains_key(c))
+            .collect();
+        have.extend(fetch(chunks).await?);
+        for row in rows.iter_mut() {
+            let bytes = match row.payload {
+                Some((1, chunk)) => have.get(&chunk),
+                Some((_, blob)) => first_chunk.get(&blob).and_then(|c| have.get(c)),
+                None => None,
+            };
+            row.info.preview = bytes.and_then(|b| preview_of(b));
+        }
+        Ok(())
+    }
+
+    /// The Node a named path points at on a ref, or `None`.
+    pub async fn path(&self, ref_or_id: &str, path: &str) -> Result<Option<ObjectId>> {
+        let head = self.resolve_commit(ref_or_id).await?;
+        let path = jennydb_core::text::canonical_path(path)?;
+        let client = self.client().await?;
+        let row = client
+            .query_one("SELECT jennydb.path_at($1, $2)", &[&head.to_hex(), &path])
+            .await
+            .map_err(|e| from_pg(&e))?;
+        row.get::<_, Option<&[u8]>>(0).map(id_from).transpose()
+    }
+
+    /// What differs between two refs.
+    pub async fn diff(&self, a: &str, b: &str) -> Result<Diff> {
+        let (a, b) = (self.resolve_commit(a).await?, self.resolve_commit(b).await?);
+        let client = self.client().await?;
+        let rows = client
+            .query(
+                "SELECT change, node_id, path, a_node, b_node FROM jennydb.diff($1, $2) \
+                 ORDER BY change, node_id, path",
+                &[&a.to_hex(), &b.to_hex()],
+            )
+            .await
+            .map_err(|e| from_pg(&e))?;
+        let mut diff = Diff::default();
+        for row in rows {
+            let opt = |i: usize| row.get::<_, Option<&[u8]>>(i).map(id_from).transpose();
+            match row.get::<_, &str>(0) {
+                "only_in_a" => diff.only_in_a.extend(opt(1)?),
+                "only_in_b" => diff.only_in_b.extend(opt(1)?),
+                _ => diff.path_changes.push((row.get(2), opt(3)?, opt(4)?)),
+            }
+        }
+        Ok(diff)
+    }
+
+    /// Where a Node came from: the Node (depth 0) and the Nodes it was derived from,
+    /// level by level, up to `depth`. A source that was never written to this database
+    /// is skipped.
+    pub async fn derivation(&self, node: &ObjectId, depth: u32) -> Result<Vec<(NodeInfo, u32)>> {
+        let levels = {
+            let client = self.client().await?;
+            client
+                .query(
+                    "SELECT node_id, depth FROM jennydb.derivation($1::bytea, $2)",
+                    &[&node.as_bytes().as_slice(), &(depth.min(1000) as i32)],
+                )
+                .await
+                .map_err(|e| from_pg(&e))?
+        };
+        let mut order: Vec<(ObjectId, u32)> = Vec::new();
+        for row in &levels {
+            order.push((id_from(row.get(0))?, row.get::<_, i32>(1).max(0) as u32));
+        }
+        let ids: Vec<ObjectId> = order.iter().map(|o| o.0).collect();
+        let mut infos: HashMap<ObjectId, NodeInfo> = self
+            .node_rows(&ids)
+            .await?
+            .into_iter()
+            .map(|r| (r.info.id, r.info))
+            .collect();
+        if !infos.contains_key(node) {
+            return Err(Error::new(
+                ErrorCode::NodeNotFound,
+                format!("There is no node {node}."),
+                "Check the id with jennydb_query.",
+            ));
+        }
+        Ok(order
+            .into_iter()
+            .filter_map(|(id, d)| infos.remove(&id).map(|info| (info, d)))
+            .collect())
+    }
+
+    /// Deduplication statistics.
+    pub async fn stats(&self) -> Result<Stats> {
+        let client = self.client().await?;
+        let row = client
+            .query_one(
+                "SELECT produced_bytes::float8, stored_bytes::float8, dedup_ratio::float8, \
+                        objects, nodes, commits, refs FROM jennydb.stats()",
+                &[],
+            )
+            .await
+            .map_err(|e| from_pg(&e))?;
+        let count = |i: usize| row.get::<_, i64>(i).max(0) as u64;
+        Ok(Stats {
+            produced_bytes: row.get::<_, f64>(0) as u64,
+            stored_bytes: row.get::<_, f64>(1) as u64,
+            dedup_ratio: row.get(2),
+            objects: count(3),
+            nodes: count(4),
+            commits: count(5),
+            refs: count(6),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn previews() {
+        assert_eq!(preview_of(b"hello").as_deref(), Some("hello"));
+        assert_eq!(
+            preview_of("引理 42\n第二行".as_bytes()).as_deref(),
+            Some("引理 42\n第二行")
+        );
+        let long = "字".repeat(2000);
+        let p = preview_of(long.as_bytes()).unwrap();
+        assert_eq!(p.chars().count(), PREVIEW_CHARS);
+        // Binary content has no preview, even when it happens to be valid UTF-8.
+        assert_eq!(preview_of(&[0xff, 0xfe, 0x00, 0x01]), None);
+        assert_eq!(preview_of(b"PK\x03\x04\x00\x00"), None);
+        assert_eq!(preview_of(b"").as_deref(), Some(""));
+    }
+
+    #[test]
+    fn id_prefixes() {
+        assert_eq!(id_prefix("A90FB768").as_deref(), Some("a90fb768"));
+        assert_eq!(id_prefix(&"0".repeat(64)).map(|s| s.len()), Some(64));
+        for bad in [
+            "a90fb76",
+            "main",
+            "a90fb76g",
+            &"0".repeat(65),
+            "a90f_768",
+            "a90f%768",
+        ] {
+            assert_eq!(id_prefix(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn ambiguity_lists_the_candidates() {
+        let (a, b) = (
+            ObjectId::from_bytes([0xab; 32]),
+            ObjectId::from_bytes([0xac; 32]),
+        );
+        let e = ambiguous("node", "abababab", &[a, b]);
+        assert_eq!(e.code, ErrorCode::AmbiguousId);
+        assert_eq!(e.hint, format!("Use a longer id. Candidates: {a}, {b}."));
+    }
+}

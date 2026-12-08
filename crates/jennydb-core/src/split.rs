@@ -38,6 +38,9 @@ pub struct SplitJson {
     pub content: Vec<u8>,
     /// The strings that were moved out, without duplicates, in order of first use.
     pub refs: Vec<ContentRef>,
+    /// Length in bytes of what reading this content back returns: the JCS form of the
+    /// whole document, with the long strings in place.
+    pub restored_len: u64,
 }
 
 /// Splits `raw` if it qualifies. Returns `None` when the content must be stored as it
@@ -55,10 +58,14 @@ pub fn split_json(raw: &[u8], objects: &mut ObjectSet) -> Option<SplitJson> {
     if long_string_depth(&parsed, 0) >= json::MAX_DEPTH {
         return None;
     }
+    // Without long strings the stored document is the restored one; otherwise the
+    // restored length is taken from the document before anything is moved out.
+    let restored_len = has_long_string(&parsed).then(|| parsed.to_jcs().len() as u64);
     let mut refs = RefList::default();
-    let replaced = move_out(parsed, objects, &mut refs);
+    let content = move_out(parsed, objects, &mut refs).to_jcs();
     Some(SplitJson {
-        content: replaced.to_jcs(),
+        restored_len: restored_len.unwrap_or(content.len() as u64),
+        content,
         refs: refs.list,
     })
 }

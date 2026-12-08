@@ -32,7 +32,8 @@ What exists today:
 | Schema migrations, `jennydb init`, `jennydb doctor` | done |
 | TLS connections (`sslmode`, `sslrootcert`) | done |
 | Task leases and shared key-value store | done |
-| Writes, commits, branches, queries | in progress |
+| Writes, commits, branches (deduplicated, safe under concurrency) | done |
+| Queries in plain SQL: `nodes_at`, `path_at`, `diff`, `log`, `derivation`, `stats` | done |
 | Merge, merge queue, gates, garbage collection | not started |
 | Full CLI, Python SDK, MCP server | not started |
 

@@ -68,26 +68,6 @@ struct NodeRow<'a> {
     payload_size: Option<i64>,
 }
 
-/// The size of the content a Node's payload refers to: the length of the Chunk, or the
-/// total length recorded in the Blob.
-///
-/// SPEC-GAP: `nodes.payload_size` is the length of the *stored* payload content. For
-/// split JSON that is the JCS document with its long strings moved out, not the length
-/// a read returns. Defined this way so the column can be recomputed from the objects.
-fn stored_payload_size(
-    reference: &ContentRef,
-    objects: &HashMap<ObjectId, &PendingObject>,
-) -> Result<i64> {
-    let object = objects
-        .get(&reference.id)
-        .ok_or_else(|| crate::error::internal("a prepared node is missing its payload object"))?;
-    let len = match reference.tag {
-        ContentTag::Chunk => object.body.len() as u64,
-        ContentTag::Blob => Blob::decode(&object.body)?.total_len,
-    };
-    Ok(len as i64)
-}
-
 impl Store {
     /// Stores prepared Nodes and everything they need. Idempotent; all in one
     /// transaction.
@@ -108,10 +88,10 @@ impl Store {
             if !seen_nodes.insert(prepared.id) {
                 continue;
             }
-            let payload_size = match &prepared.node.payload {
-                Some(p) => Some(stored_payload_size(&p.content, &by_id)?),
-                None => None,
-            };
+            // SPEC-GAP: `nodes.payload_size` is the length of what a read returns (for
+            // split JSON, the JCS form with its strings in place). It depends only on the
+            // Node, so every writer of the same Node records the same value.
+            let payload_size = prepared.payload_size.map(|n| n as i64);
             rows.push(NodeRow {
                 id: &prepared.id,
                 node: &prepared.node,

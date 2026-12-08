@@ -29,6 +29,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "roles",
         sql: include_str!("../../../migrations/0002_roles.sql"),
     },
+    Migration {
+        version: 3,
+        name: "functions",
+        sql: include_str!("../../../migrations/0003_functions.sql"),
+    },
 ];
 
 /// The roles migration. It needs CREATEROLE, so `init --no-roles` leaves it out and a
@@ -36,7 +41,7 @@ pub const MIGRATIONS: &[Migration] = &[
 pub const ROLES_MIGRATION: i32 = 2;
 /// The oldest and newest schema versions this build can work with.
 pub const SCHEMA_VERSION_MIN: i32 = 1;
-pub const SCHEMA_VERSION_MAX: i32 = 2;
+pub const SCHEMA_VERSION_MAX: i32 = 3;
 
 const MAIN: &str = "main";
 
@@ -365,19 +370,22 @@ mod tests {
             status(&[]).check().unwrap_err().code,
             ErrorCode::NotInitialized
         );
-        assert!(status(&[1]).check().is_ok(), "roles are optional");
-        assert!(status(&[1, 2]).check().is_ok());
-        assert!(!status(&[1]).has_roles());
-        assert!(status(&[1, 2]).has_roles());
-        let e = status(&[1, 2, 3]).check().unwrap_err();
+        assert!(status(&[1, 3]).check().is_ok(), "roles are optional");
+        assert!(status(&[1, 2, 3]).check().is_ok());
+        assert!(!status(&[1, 3]).has_roles());
+        assert!(status(&[1, 2, 3]).has_roles());
+        let e = status(&[1, 2, 3, 4]).check().unwrap_err();
         assert_eq!(e.code, ErrorCode::SchemaMismatch);
         assert!(
             e.hint
-                .starts_with("Database is at version 3, this client supports 1")
+                .starts_with("Database is at version 4, this client supports 1")
         );
-        assert_eq!(
-            status(&[2]).check().unwrap_err().code,
-            ErrorCode::SchemaMismatch
-        );
+        // A required migration is missing: an older installation, upgraded by `init`.
+        for older in [&[1][..], &[1, 2], &[2]] {
+            assert_eq!(
+                status(older).check().unwrap_err().code,
+                ErrorCode::SchemaMismatch
+            );
+        }
     }
 }

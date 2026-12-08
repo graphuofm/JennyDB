@@ -51,8 +51,10 @@ pub struct PreparedNode {
     pub id: ObjectId,
     /// The Node in canonical form.
     pub node: Node,
-    /// Length in bytes of the content the caller passed, if any.
-    pub content_len: Option<u64>,
+    /// Length in bytes of what reading the Node's content returns, if it has content:
+    /// the bytes passed in, or for split JSON the JCS form of the document. Depends only
+    /// on the Node, not on how the caller formatted the input.
+    pub payload_size: Option<u64>,
     /// Every object the Node needs, without duplicates, the Node itself last.
     pub objects: Vec<PendingObject>,
 }
@@ -71,6 +73,7 @@ pub fn prepare_node(input: &NodeInput<'_>) -> Result<PreparedNode, Error> {
 
     let mut objects = ObjectSet::new();
     let mut node_refs: Vec<ObjectId> = Vec::new();
+    let mut payload_size = None;
     let payload = match input.content {
         None => None,
         Some(raw) => {
@@ -91,6 +94,7 @@ pub fn prepare_node(input: &NodeInput<'_>) -> Result<PreparedNode, Error> {
                 ),
                 None => (store_content(raw, &mut objects), PayloadEncoding::Raw),
             };
+            payload_size = Some(split.as_ref().map_or(raw.len() as u64, |s| s.restored_len));
             node_refs.push(content.id);
             // split.refs has no duplicates; only the content itself could repeat.
             let moved_out = split.iter().flat_map(|s| &s.refs).map(|r| r.id);
@@ -129,7 +133,7 @@ pub fn prepare_node(input: &NodeInput<'_>) -> Result<PreparedNode, Error> {
     Ok(PreparedNode {
         id,
         node,
-        content_len: input.content.map(|c| c.len() as u64),
+        payload_size,
         objects: objects.into_vec(),
     })
 }
@@ -187,7 +191,7 @@ mod tests {
         assert_eq!(p.objects[0].id, p.id);
         assert_eq!(p.objects[0].object_type, ObjectType::Node);
         assert!(p.objects[0].refs.is_empty());
-        assert_eq!(p.content_len, None);
+        assert_eq!(p.payload_size, None);
         assert_eq!(read(&p), None);
     }
 
@@ -263,7 +267,9 @@ mod tests {
             node_obj.refs[1],
             object_id(ObjectType::Chunk, long.as_bytes())
         );
-        assert_eq!(p.content_len, Some(raw.len() as u64));
+        // The size is that of the canonical form a read returns, not of the input.
+        let canonical = format!(r#"{{"n":2,"output":"{long}","tool":"search"}}"#);
+        assert_eq!(p.payload_size, Some(canonical.len() as u64));
         let restored = String::from_utf8(read(&p).unwrap()).unwrap();
         assert_eq!(
             restored,
