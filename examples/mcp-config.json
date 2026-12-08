@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "jennydb": {
+      "command": "jennydb",
+      "args": ["mcp"],
+      "env": {
+        "JENNYDB_URL": "postgresql://agent_a17@db.internal/research?sslmode=verify-full",
+        "JENNYDB_AGENT": "a17",
+        "JENNYDB_MODEL": "the-model-this-agent-runs-on"
+      }
+    }
+  }
+}

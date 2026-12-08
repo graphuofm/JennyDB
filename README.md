@@ -6,11 +6,42 @@ Agents store their work as facts. Identical content is stored once, every agent 
 on its own branch, finished work merges back into `main` without conflicts, and every
 fact can be traced to the facts it was derived from and to the agent that produced it.
 
-- **Postgres is the only dependency.** No extensions, no superuser, no extra services.
-  Runs on managed Postgres such as Amazon RDS. Postgres 15 to 18.
+Give it to an agent, over MCP:
+
+```json
+{
+  "mcpServers": {
+    "jennydb": {
+      "command": "jennydb",
+      "args": ["mcp"],
+      "env": { "JENNYDB_URL": "postgresql://agent_a17@db.internal/research", "JENNYDB_AGENT": "a17" }
+    }
+  }
+}
+```
+
+Or use it from Python:
+
+```python
+import jennydb
+
+db = jennydb.connect()                         # reads JENNYDB_URL
+br = db.branch(task="lemma-42")                # agents/<you>/lemma-42, from main
+
+if db.claim("subgoal/lemma-42"):
+    n = br.put("lemma", lean_source, attrs={"statement": stmt, "verified": True},
+               derived_from=[lemma_a, lemma_b])
+    br.commit("prove lemma-42 by induction")
+    db.merge_request(br.name, into="main")
+
+print(db.stats().dedup_ratio)
+```
+
+- **Postgres is the only dependency.** No extensions, no superuser, no extra services,
+  so it fits managed Postgres such as Amazon RDS. Postgres 15 to 18.
 - **Built for agents.** A small set of git-like verbs over MCP, structured output,
   errors that say what to do next, writes that are safe to retry.
-- **Light.** One static binary (CLI and MCP server) and a Python SDK, both on a Rust core.
+- **Light.** One binary (CLI and MCP server) and a Python SDK, both on a Rust core.
 
 ## Status: early development
 
@@ -22,6 +53,7 @@ JennyDB is being built in the open and is **not ready for use**.
 | Database schema | Migrations exist, **not released**. They may still change. |
 | Permissions | Hardened and attacked by independent reviewers, see [docs/security.md](docs/security.md). |
 | Releases | None. Nothing is published to PyPI or crates.io. |
+| Tested on | Postgres 15, 16, 17 and 18 in CI. Not yet tested on Amazon RDS or behind a connection pooler. |
 | License | Not chosen yet. Until a license is added, the code is here to be read. |
 
 What exists today:
@@ -40,6 +72,7 @@ What exists today:
 | Command line: every command, `--json`, exit codes, `jennydb.toml` | done |
 | MCP server (`jennydb mcp`): 12 tools over stdio | done |
 | Python SDK (`import jennydb`), typed, one abi3 wheel for Python 3.9+ | done, not on PyPI |
+| Benchmarks, examples, a one-page guide for language models | done |
 
 ## Try what is there
 
@@ -79,22 +112,9 @@ server uses:
 
 ### For agents: the MCP server
 
-The same binary is an MCP server, over standard input and output. No Node.js, no
-Python. Add it to any MCP client:
-
-```json
-{
-  "mcpServers": {
-    "jennydb": {
-      "command": "jennydb",
-      "args": ["mcp"],
-      "env": { "JENNYDB_URL": "postgresql://agent_a17@db.internal/research", "JENNYDB_AGENT": "a17" }
-    }
-  }
-}
-```
-
-The agent gets twelve tools and a ten-line description of the workflow:
+The same binary is an MCP server, over standard input and output (`jennydb mcp`,
+configured as at the top of this page). No Node.js, no Python. The agent gets twelve
+tools and a ten-line description of the workflow:
 
 | Tool | What it does |
 |---|---|
@@ -119,21 +139,6 @@ What agents read back was written by other agents. Treat it as data: see
 [docs/security.md](docs/security.md).
 
 ### From Python
-
-```python
-import jennydb
-
-db = jennydb.connect()                         # reads JENNYDB_URL
-br = db.branch(task="lemma-42")                # agents/<you>/lemma-42, from main
-
-if db.claim("subgoal/lemma-42"):
-    n = br.put("lemma", lean_source, attrs={"statement": stmt, "verified": True},
-               derived_from=[lemma_a, lemma_b])
-    br.commit("prove lemma-42 by induction")
-    db.merge_request(br.name, into="main")
-
-print(db.stats().dedup_ratio)
-```
 
 The SDK is a thin, synchronous layer over the same Rust core as the command line. A
 `Database` is thread-safe and has its own connection pool; a `Branch` buffers `put`,
@@ -168,6 +173,20 @@ private certificate authority, add `sslrootcert=/path/to/ca.pem` (for Amazon RDS
 RDS certificate bundle). Prefer the environment variable over `--url`: command-line
 arguments are visible to other users of the machine.
 
+## More
+
+- [docs/benchmarks.md](docs/benchmarks.md): storage reduction on real agent
+  trajectories (16× to 89×, depending on how much context each step repeats), a
+  1000-step search tree, branch creation with 10 000 branches alive (p99 4.2 ms), and
+  1000 concurrent writers (a million nodes, none lost, none stored twice). With the
+  setup, the method and what the numbers do not show.
+- [docs/llms.txt](docs/llms.txt): concepts, workflow and every tool on one page, for
+  language models and the people who configure them.
+- [docs/security.md](docs/security.md): what the database enforces, what it cannot,
+  and a deployment checklist.
+- [examples/](examples/): an MCP configuration, and several agents proving a theorem
+  together with the Python SDK.
+
 ## Development
 
 ```sh
@@ -184,8 +203,6 @@ The Python tests use the same server:
 ```sh
 cd python && pip install maturin pytest 'psycopg[binary]' && maturin develop && pytest
 ```
-
-Security model and deployment checklist: [docs/security.md](docs/security.md).
 
 The byte format is a hard contract once released: the vectors in
 [testdata/vectors](testdata/vectors) pin it, and its fine print is listed in
