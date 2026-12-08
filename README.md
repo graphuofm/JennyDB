@@ -53,7 +53,8 @@ JennyDB is being built in the open and is **not ready for use**.
 | Database schema | Migrations exist, **not released**. They may still change. |
 | Permissions | Hardened and attacked by independent reviewers, see [docs/security.md](docs/security.md). |
 | Releases | None. Nothing is published to PyPI or crates.io. |
-| Tested on | Postgres 15, 16, 17 and 18 in CI. Not yet tested on Amazon RDS or behind a connection pooler. |
+| Tested on | Linux, with Postgres 15, 16, 17 and 18 in CI. Not yet tested on Amazon RDS or behind a connection pooler. |
+| Platforms | Linux x86_64 and arm64 are what JennyDB is built and tested for. It also builds on macOS, on a best-effort basis. |
 | License | Not chosen yet. Until a license is added, the code is here to be read. |
 
 What exists today:
