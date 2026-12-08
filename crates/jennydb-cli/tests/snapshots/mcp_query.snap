@@ -1,0 +1,37 @@
+---
+source: crates/jennydb-cli/tests/mcp.rs
+expression: value
+---
+{
+  "items": [
+    {
+      "id": "[id]",
+      "short_id": "[short]",
+      "kind": "claim",
+      "content_type": "text/plain",
+      "size": 25,
+      "attrs": {
+        "topic": "lemma-42"
+      },
+      "derived_from": [],
+      "canonical_key": null,
+      "preview": "Lemma 42 holds for n = 2.",
+      "created_at": "[time]"
+    },
+    {
+      "id": "[id]",
+      "short_id": "[short]",
+      "kind": "claim",
+      "content_type": "text/plain",
+      "size": 25,
+      "attrs": {
+        "topic": "lemma-42"
+      },
+      "derived_from": [],
+      "canonical_key": null,
+      "preview": "Lemma 42 holds for n = 1.",
+      "created_at": "[time]"
+    }
+  ],
+  "next_cursor": null
+}

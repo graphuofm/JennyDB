@@ -1,0 +1,10 @@
+---
+source: crates/jennydb-cli/tests/mcp.rs
+expression: value
+---
+{
+  "branch": "agents/a17/lemma-42",
+  "head": "[id]",
+  "created": true,
+  "default_branch": "agents/a17/lemma-42"
+}

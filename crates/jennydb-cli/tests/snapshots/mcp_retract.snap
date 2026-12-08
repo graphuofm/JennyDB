@@ -1,0 +1,11 @@
+---
+source: crates/jennydb-cli/tests/mcp.rs
+expression: value
+---
+{
+  "commit": "[id]",
+  "branch": "agents/a17/lemma-42",
+  "retracted": [
+    "[id]"
+  ]
+}

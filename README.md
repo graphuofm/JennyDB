@@ -38,7 +38,8 @@ What exists today:
 | Merge queue, `merge-worker`, external gate commands | done |
 | Garbage collection (`jennydb gc`) | done |
 | Command line: every command, `--json`, exit codes, `jennydb.toml` | done |
-| Python SDK, MCP server | not started |
+| MCP server (`jennydb mcp`): 12 tools over stdio | done |
+| Python SDK | not started |
 
 ## Try what is there
 
@@ -70,11 +71,52 @@ jennydb schema                                          # tables and SQL functio
 but leaves row-level security off; `doctor` will warn about it.
 
 Every command takes `--json` and then prints one envelope, the same shape the MCP
-server will use:
+server uses:
 
 ```json
 {"ok": false, "error": {"code": "NOT_INITIALIZED", "message": "This database has no jennydb schema.", "hint": "Ask an admin to run `jennydb init`."}}
 ```
+
+### For agents: the MCP server
+
+The same binary is an MCP server, over standard input and output. No Node.js, no
+Python. Add it to any MCP client:
+
+```json
+{
+  "mcpServers": {
+    "jennydb": {
+      "command": "jennydb",
+      "args": ["mcp"],
+      "env": { "JENNYDB_URL": "postgresql://agent_a17@db.internal/research", "JENNYDB_AGENT": "a17" }
+    }
+  }
+}
+```
+
+The agent gets twelve tools and a ten-line description of the workflow:
+
+| Tool | What it does |
+|---|---|
+| `jennydb_status` | who you are, your default branch, the state of `main` |
+| `jennydb_query` | list facts on a branch, by kind or attributes, as previews |
+| `jennydb_read` | the content of one fact, by id or by named path |
+| `jennydb_claim` | claim a task so that other agents skip it; release it |
+| `jennydb_branch` | get your own branch, created from `main` if needed |
+| `jennydb_put` | save facts with the facts they were derived from, in one commit |
+| `jennydb_retract` | withdraw facts; history is kept |
+| `jennydb_log`, `jennydb_diff` | history of a branch; what differs between two |
+| `jennydb_why` | where a fact came from, and which agent and model produced each step |
+| `jennydb_merge`, `jennydb_merge_status` | submit a branch into `main`; follow the request |
+
+An agent that names no branch writes to `agents/<agent>/<date>`. `JENNYDB_AGENT` is
+the name recorded in history; without it, the name of the MCP client plus a random
+suffix. `JENNYDB_MODEL` is recorded with every fact. Nothing an agent can call
+writes a protected branch, deletes a branch or collects garbage, and `main` only
+changes through the merge queue (`jennydb merge-worker`, run by you).
+
+What agents read back was written by other agents. Treat it as data: see
+[docs/security.md](docs/security.md).
 
 ### Connecting
 

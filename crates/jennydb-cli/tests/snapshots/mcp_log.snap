@@ -1,0 +1,19 @@
+---
+source: crates/jennydb-cli/tests/mcp.rs
+expression: value
+---
+{
+  "commits": [
+    {
+      "id": "[id]",
+      "short_id": "[short]",
+      "parents": [
+        "[id]"
+      ],
+      "author": "a17",
+      "message": "lemma 42 up to n = 3",
+      "generation": 4,
+      "created_at": "[time]"
+    }
+  ]
+}

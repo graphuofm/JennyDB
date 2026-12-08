@@ -1,0 +1,398 @@
+---
+source: crates/jennydb-cli/tests/mcp.rs
+expression: value
+---
+[
+  {
+    "name": "jennydb_status",
+    "description": "Show who you are, your default branch, and the latest state of main. Call this first if unsure.",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {}
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "jennydb_branch",
+    "description": "Get your own working branch, creating it from main if needed. Returns the branch name to use in other tools.",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "task": {
+          "type": "string",
+          "description": "A short name for the piece of work, like \"lemma-42\". Your branch is then agents/<you>/<task>. Defaults to today's date."
+        },
+        "name": {
+          "type": "string",
+          "description": "The full branch name to use instead of agents/<you>/<task>. Rarely needed."
+        },
+        "from": {
+          "type": "string",
+          "description": "The branch, tag or commit id to start from. Defaults to \"main\"."
+        }
+      }
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "jennydb_put",
+    "description": "Save one or more facts to your branch and commit them in one step. Identical content is stored once. Use derived_from to cite the facts each one is based on.",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "branch": {
+          "type": "string",
+          "description": "The branch to write to. Defaults to your default branch (see jennydb_branch)."
+        },
+        "nodes": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "kind": {
+                "description": "What kind of fact this is, like \"claim\", \"result\", \"plan\" or \"note\". Lowercase letters, digits, '.', '_' and '-'.",
+                "type": "string"
+              },
+              "content": {
+                "description": "The content. A string is stored as text; an object or array is stored as JSON; binary data is given as {\"base64\": \"...\"}."
+              },
+              "content_type": {
+                "description": "The media type of the content, like \"text/markdown\". Defaults to \"text/plain\" for strings and \"application/json\" for objects and arrays.",
+                "type": "string"
+              },
+              "attrs": {
+                "description": "Small searchable attributes, like {\"topic\": \"lemma-42\", \"step\": 3}. jennydb_query can filter on them.",
+                "type": "object",
+                "additionalProperties": true
+              },
+              "derived_from": {
+                "description": "The ids of the facts this one is based on, as returned by jennydb_query or by an earlier jennydb_put (not facts from this same call). Full ids or prefixes of at least 8 characters.",
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "path": {
+                "description": "A name for this fact on the branch, like \"plan/current\". Writing the same path again replaces what it points to; jennydb_read can read by path.",
+                "type": "string"
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "kind"
+            ]
+          },
+          "description": "The facts to save, at most 100 per call and 16 MiB in total."
+        },
+        "message": {
+          "type": "string",
+          "description": "A one-line description of this commit."
+        },
+        "idempotency_key": {
+          "type": "string",
+          "description": "Any unique string. Retrying a call with the same key returns the first result instead of committing twice."
+        }
+      },
+      "required": [
+        "nodes"
+      ]
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "jennydb_retract",
+    "description": "Mark facts on your branch as withdrawn, for example when they turn out to be wrong. History is kept.",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "branch": {
+          "type": "string",
+          "description": "The branch to change. Defaults to your default branch (see jennydb_branch)."
+        },
+        "node_ids": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "The ids of the facts to withdraw. Full ids or prefixes of at least 8 characters."
+        },
+        "message": {
+          "type": "string",
+          "description": "A one-line reason, kept in the history."
+        }
+      },
+      "required": [
+        "node_ids"
+      ]
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "jennydb_query",
+    "description": "List facts visible on a branch, newest first. Filter by kind or by attribute values. Returns previews, not full content.",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "ref": {
+          "type": "string",
+          "description": "The branch, tag or commit id to look at. Defaults to \"main\"."
+        },
+        "kind": {
+          "type": "string",
+          "description": "Only facts of this kind, like \"claim\"."
+        },
+        "where": {
+          "type": "object",
+          "additionalProperties": true,
+          "description": "Only facts whose attrs contain these values, like {\"topic\": \"lemma-42\"}."
+        },
+        "limit": {
+          "type": "integer",
+          "maximum": 100,
+          "minimum": 1,
+          "description": "How many facts to return. Defaults to 20, at most 100."
+        },
+        "cursor": {
+          "type": "string",
+          "description": "The next_cursor of the previous page, to continue from there."
+        }
+      }
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "jennydb_read",
+    "description": "Read the content of one fact, by id or by named path. Long content is truncated unless full is true.",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "node_id": {
+          "type": "string",
+          "description": "The id of the fact to read: a full id or a prefix of at least 8 characters. Give either node_id or path."
+        },
+        "ref": {
+          "type": "string",
+          "description": "With path: the branch, tag or commit id on which to look the path up. Defaults to \"main\"."
+        },
+        "path": {
+          "type": "string",
+          "description": "A named path like \"plan/current\", instead of node_id."
+        },
+        "full": {
+          "type": "boolean",
+          "description": "Return the whole content instead of the first max_chars characters."
+        },
+        "max_chars": {
+          "type": "integer",
+          "description": "How many characters of content to return when full is not set. Defaults to 4000.",
+          "minimum": 1
+        }
+      }
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "jennydb_log",
+    "description": "Show recent commits on a branch.",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "ref": {
+          "type": "string",
+          "description": "The branch, tag or commit id whose history to show. Defaults to \"main\"."
+        },
+        "limit": {
+          "type": "integer",
+          "maximum": 100,
+          "minimum": 1,
+          "description": "How many commits to return, newest first. Defaults to 20, at most 100."
+        }
+      }
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "jennydb_diff",
+    "description": "Show which facts exist on one branch but not the other.",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "a": {
+          "type": "string",
+          "description": "The first branch, tag or commit id, like \"main\"."
+        },
+        "b": {
+          "type": "string",
+          "description": "The second branch, tag or commit id, like your own branch."
+        },
+        "limit": {
+          "type": "integer",
+          "maximum": 500,
+          "minimum": 1,
+          "description": "How many facts to list on each side. Defaults to 50, at most 500."
+        }
+      },
+      "required": [
+        "a",
+        "b"
+      ]
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "jennydb_why",
+    "description": "Explain where a fact came from: the facts it was derived from, and which agent and model produced each.",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "node_id": {
+          "type": "string",
+          "description": "The id of the fact to explain: a full id or a prefix of at least 8 characters."
+        },
+        "depth": {
+          "type": "integer",
+          "maximum": 50,
+          "minimum": 0,
+          "description": "How many levels of sources to follow. Defaults to 5, at most 50."
+        }
+      },
+      "required": [
+        "node_id"
+      ]
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "jennydb_merge",
+    "description": "Submit a branch to be merged into main (or another target). Protected targets go through a review queue; check progress with jennydb_merge_status.",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "source": {
+          "type": "string",
+          "description": "The branch to submit. Defaults to your default branch (see jennydb_branch)."
+        },
+        "into": {
+          "type": "string",
+          "description": "The branch to merge into. Defaults to \"main\"."
+        }
+      }
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "jennydb_merge_status",
+    "description": "Check a merge request: queued, running, done, or failed with a reason.",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "request_id": {
+          "type": "integer",
+          "description": "The request_id returned by jennydb_merge."
+        }
+      },
+      "required": [
+        "request_id"
+      ]
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "jennydb_claim",
+    "description": "Claim a task key so other agents skip it, or release it when done. Claims expire automatically.",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "key": {
+          "type": "string",
+          "description": "A name for the task that every agent would use for it, like \"lemma-42\"."
+        },
+        "ttl_seconds": {
+          "type": "integer",
+          "description": "Seconds until the claim expires by itself. Defaults to 600. Claim again to extend.",
+          "minimum": 1
+        },
+        "release": {
+          "type": "boolean",
+          "description": "Set to true to give the claim back instead of taking it."
+        }
+      },
+      "required": [
+        "key"
+      ]
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  }
+]

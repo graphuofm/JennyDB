@@ -8,6 +8,7 @@
 //! The exit code follows SPEC 8.3.
 
 mod config;
+mod mcp;
 mod render;
 
 use std::io::Write;
@@ -177,6 +178,8 @@ enum Command {
     },
     /// Show deduplication ratio, stored bytes and counts.
     Stats,
+    /// Serve the Model Context Protocol on standard input and output, for agents.
+    Mcp,
     /// Print the tables and SQL functions, for writing queries by hand.
     Schema,
     /// Print the software version, the object format version and the supported schema versions.
@@ -463,6 +466,17 @@ async fn run(cli: &Cli) -> Result<Output, Error> {
                      schema_versions {SCHEMA_VERSION_MIN}-{SCHEMA_VERSION_MAX}"
                 ),
             ))
+        }
+        Command::Mcp => {
+            mcp::serve(mcp::Settings {
+                url: cli.url.clone(),
+                agent: cli.agent.clone(),
+                model: cli.model.clone(),
+                config: cli.config.clone(),
+            })
+            .await?;
+            // Standard output belongs to the protocol: nothing is printed after it.
+            Ok(Output::default())
         }
         Command::Schema => {
             let text = include_str!("schema.txt").trim_end();
@@ -1313,7 +1327,8 @@ async fn main() -> ExitCode {
     };
     // write, not println: a closed pipe (`jennydb version | head -0`) must not panic.
     let mut stdout = std::io::stdout().lock();
-    if cli.json {
+    // `mcp` owns standard output while it runs; it never gets an envelope of its own.
+    if cli.json && !matches!(cli.command, Command::Mcp) {
         let _ = writeln!(stdout, "{envelope}");
     } else {
         if let Some(bytes) = raw {

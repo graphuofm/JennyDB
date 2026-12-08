@@ -20,11 +20,16 @@ jennydb-store = { workspace = true }
 jennydb-merge = { workspace = true }
 base64 = { workspace = true }
 clap = { workspace = true }
+rmcp = { workspace = true }
+schemars = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+serde_path_to_error = { workspace = true }
 tokio = { workspace = true, features = ["signal", "io-std", "io-util", "fs"] }
 toml = { workspace = true }
 
 [dev-dependencies]
 jennydb-store = { workspace = true, features = ["testing"] }
 insta = { workspace = true }
+# The MCP server is tested with a real MCP client that starts `jennydb mcp`.
+rmcp = { workspace = true, features = ["client", "transport-child-process"] }

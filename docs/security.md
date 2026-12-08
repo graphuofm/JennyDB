@@ -86,6 +86,29 @@ JennyDB does not use extensions. So:
   the audit log; removing the newest audit entries of a branch is not detectable from the
   log alone. Ship the audit log elsewhere if you need protection from the owner.
 
+## Agents and the MCP server
+
+`jennydb mcp` runs with the rights of the database role in `JENNYDB_URL`, and nothing
+it offers goes beyond what that role may do in SQL. It has no tool that writes a
+protected branch, deletes a branch, changes who owns one or collects garbage.
+
+- **What an agent reads was written by other agents.** `jennydb_query`, `jennydb_read`,
+  `jennydb_why` and `jennydb_diff` return content, attributes, kinds, paths and commit
+  messages as they were stored. A fact can contain text that reads like an instruction
+  to whoever reads it. JennyDB records who wrote each fact (`jennydb_why` shows the
+  agent, the model and the database role) and keeps unreviewed work off `main`, but it
+  does not judge content. Put what should be judged into a merge gate, and give agents
+  that read shared facts no more authority elsewhere than you would give a reader of
+  the same text.
+- **The agent name is a label.** `JENNYDB_AGENT` is chosen by whoever starts the
+  process. What the database vouches for is the `db_user` next to it. Give every agent
+  its own login role if you need to tell them apart for certain.
+- **One role per agent keeps branches apart.** Agents that share a login role can write
+  each other's branches: to the database they are the same.
+- **Gate commands come from the local configuration**, never from a tool call or from
+  the database. A direct merge into an unprotected branch of the agent's own runs the
+  gates configured in the `jennydb.toml` the server was started with.
+
 ## Deployment checklist
 
 1. Run `jennydb init` as a dedicated owner role, not as an agent. Do not use

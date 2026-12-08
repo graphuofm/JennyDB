@@ -1,0 +1,9 @@
+---
+source: crates/jennydb-cli/tests/mcp.rs
+expression: value
+---
+{
+  "claimed": true,
+  "holder": "a17",
+  "expires_at": "[time]"
+}

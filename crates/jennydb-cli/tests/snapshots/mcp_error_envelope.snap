@@ -1,0 +1,12 @@
+---
+source: crates/jennydb-cli/tests/mcp.rs
+expression: value
+---
+{
+  "ok": false,
+  "error": {
+    "code": "CONNECTION_FAILED",
+    "message": "No database connection string was given.",
+    "hint": "Check JENNYDB_URL and that the database is reachable."
+  }
+}

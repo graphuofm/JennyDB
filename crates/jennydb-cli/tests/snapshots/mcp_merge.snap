@@ -1,0 +1,11 @@
+---
+source: crates/jennydb-cli/tests/mcp.rs
+expression: value
+---
+{
+  "request_id": 2,
+  "status": "queued",
+  "result_commit": null,
+  "source": "agents/a17/lemma-42",
+  "into": "main"
+}

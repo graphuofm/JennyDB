@@ -1,0 +1,13 @@
+---
+source: crates/jennydb-cli/tests/mcp.rs
+expression: value
+---
+{
+  "request_id": null,
+  "status": "done",
+  "result_commit": "[id]",
+  "source": "agents/a17/side",
+  "into": "agents/a17/lemma-42",
+  "outcome": "merged",
+  "conflicts": []
+}

@@ -1,0 +1,25 @@
+---
+source: crates/jennydb-cli/tests/mcp.rs
+expression: value
+---
+{
+  "commit": "[id]",
+  "branch": "agents/a17/lemma-42",
+  "nodes": [
+    {
+      "id": "[id]",
+      "short_id": "[short]",
+      "deduped": false
+    },
+    {
+      "id": "[id]",
+      "short_id": "[short]",
+      "deduped": false
+    },
+    {
+      "id": "[id]",
+      "short_id": "[short]",
+      "deduped": false
+    }
+  ]
+}

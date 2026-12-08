@@ -1,0 +1,17 @@
+---
+source: crates/jennydb-cli/tests/mcp.rs
+expression: value
+---
+{
+  "agent": "a17",
+  "model": "test-model",
+  "db_user": "[role]",
+  "default_branch": "agents/a17/[date]",
+  "your_branches": [],
+  "main_head": "[id]",
+  "counts": {
+    "nodes": 3,
+    "commits": 4,
+    "branches": 2
+  }
+}

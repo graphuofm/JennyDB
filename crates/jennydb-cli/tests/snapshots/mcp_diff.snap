@@ -1,0 +1,40 @@
+---
+source: crates/jennydb-cli/tests/mcp.rs
+expression: value
+---
+{
+  "only_in_a": [],
+  "only_in_b": [
+    {
+      "id": "[id]",
+      "short_id": "[short]",
+      "kind": "result",
+      "preview": "Lemma 42 holds for n = 3, by induction from n = 2."
+    },
+    {
+      "id": "[id]",
+      "short_id": "[short]",
+      "kind": "note",
+      "preview": "The induction step does not depend on lemma 7."
+    },
+    {
+      "id": "[id]",
+      "short_id": "[short]",
+      "kind": "result",
+      "preview": "{\"cases\":[1,2,3],\"statement\":\"Lemma 42 holds for all n <= 3\"}"
+    }
+  ],
+  "path_changes": [
+    {
+      "path": "lemma-42/summary",
+      "a": null,
+      "b": "[id]"
+    }
+  ],
+  "counts": {
+    "only_in_a": 0,
+    "only_in_b": 3,
+    "path_changes": 1
+  },
+  "truncated": false
+}

@@ -29,6 +29,10 @@ zstd = "0.14"
 
 clap = { version = "4.6", features = ["derive", "env"] }
 toml = "1"
+# The official Rust MCP SDK (SPEC section 9).
+rmcp = { version = "3", default-features = false, features = ["macros", "server", "transport-io"] }
+schemars = "1"
+serde_path_to_error = "0.1"
 base64 = "0.23"
 insta = { version = "1.49", features = ["filters", "json"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }

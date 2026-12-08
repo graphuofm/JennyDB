@@ -1,0 +1,66 @@
+---
+source: crates/jennydb-cli/tests/mcp.rs
+expression: value
+---
+{
+  "tree": [
+    {
+      "node": {
+        "id": "[id]",
+        "short_id": "[short]",
+        "kind": "result",
+        "content_type": "text/plain",
+        "size": 50,
+        "attrs": {
+          "topic": "lemma-42",
+          "verified": true
+        },
+        "derived_from": [
+          "[id]"
+        ],
+        "canonical_key": null,
+        "preview": "Lemma 42 holds for n = 3, by induction from n = 2.",
+        "created_at": "[time]"
+      },
+      "depth": 0,
+      "attestations": [
+        {
+          "agent": "a17",
+          "model": "test-model",
+          "session": "[session]",
+          "db_user": "[role]",
+          "commit": "[id]",
+          "at": "[time]"
+        }
+      ]
+    },
+    {
+      "node": {
+        "id": "[id]",
+        "short_id": "[short]",
+        "kind": "claim",
+        "content_type": "text/plain",
+        "size": 25,
+        "attrs": {
+          "topic": "lemma-42"
+        },
+        "derived_from": [],
+        "canonical_key": null,
+        "preview": "Lemma 42 holds for n = 2.",
+        "created_at": "[time]"
+      },
+      "depth": 1,
+      "attestations": [
+        {
+          "agent": "admin",
+          "model": null,
+          "session": null,
+          "db_user": "[role]",
+          "commit": "[id]",
+          "at": "[time]"
+        }
+      ]
+    }
+  ],
+  "truncated": false
+}
