@@ -1,0 +1,30 @@
+---
+source: crates/jennydb-cli/tests/commands.rs
+expression: "ok(u, &[\"log\", \"agents/t/work\", \"-n\", \"2\"])"
+---
+{
+  "commits": [
+    {
+      "id": "[id]",
+      "short_id": "[short]",
+      "parents": [
+        "[id]"
+      ],
+      "author": "tester",
+      "message": null,
+      "generation": 9,
+      "created_at": "[time]"
+    },
+    {
+      "id": "[id]",
+      "short_id": "[short]",
+      "parents": [
+        "[id]"
+      ],
+      "author": "tester",
+      "message": null,
+      "generation": 8,
+      "created_at": "[time]"
+    }
+  ]
+}

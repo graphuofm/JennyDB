@@ -112,7 +112,7 @@ async fn drain(worker: &Worker) {
 
 fn gate(target: &str, command: &str, timeout_seconds: Option<u64>) -> GateConfig {
     GateConfig {
-        target: target.to_owned(),
+        target: Some(target.to_owned()),
         gate: CommandGate::new(command, timeout_seconds.map(Duration::from_secs)).unwrap(),
     }
 }

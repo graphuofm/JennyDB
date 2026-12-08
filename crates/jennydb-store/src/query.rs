@@ -58,6 +58,20 @@ pub struct Stats {
     pub refs: u64,
 }
 
+/// Who produced a Node, in which commit (SPEC 3.1: provenance).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Attestation {
+    pub node_id: ObjectId,
+    pub commit_id: ObjectId,
+    /// The agent name stated by the writer.
+    pub agent: String,
+    pub model: Option<String>,
+    pub session: Option<String>,
+    /// The database role that wrote it; this one cannot be chosen by the writer.
+    pub db_user: String,
+    pub at_ms: i64,
+}
+
 /// Filters for [`Store::nodes`].
 #[derive(Debug, Clone, Default)]
 pub struct NodeFilter<'a> {
@@ -493,10 +507,10 @@ impl Store {
         }
         let ids: Vec<ObjectId> = order.iter().map(|o| o.0).collect();
         let mut infos: HashMap<ObjectId, NodeInfo> = self
-            .node_rows(&ids)
+            .node_infos(&ids)
             .await?
             .into_iter()
-            .map(|r| (r.info.id, r.info))
+            .map(|info| (info.id, info))
             .collect();
         if !infos.contains_key(node) {
             return Err(Error::new(
@@ -509,6 +523,34 @@ impl Store {
             .into_iter()
             .filter_map(|(id, d)| infos.remove(&id).map(|info| (info, d)))
             .collect())
+    }
+
+    /// The attestations of the given Nodes, oldest first.
+    pub async fn attestations(&self, nodes: &[ObjectId]) -> Result<Vec<Attestation>> {
+        let keys: Vec<&[u8]> = nodes.iter().map(|id| id.as_bytes().as_slice()).collect();
+        let client = self.client().await?;
+        let rows = client
+            .query(
+                "SELECT node_id::bytea, commit_id::bytea, agent, model, session, db_user, \
+                        (extract(epoch FROM at) * 1000)::bigint \
+                 FROM jennydb.attestations WHERE node_id = ANY($1::bytea[]) ORDER BY at, commit_id",
+                &[&keys],
+            )
+            .await
+            .map_err(|e| from_pg(&e))?;
+        rows.iter()
+            .map(|r| {
+                Ok(Attestation {
+                    node_id: id_from(r.get(0))?,
+                    commit_id: id_from(r.get(1))?,
+                    agent: r.get(2),
+                    model: r.get(3),
+                    session: r.get(4),
+                    db_user: r.get(5),
+                    at_ms: r.get(6),
+                })
+            })
+            .collect()
     }
 
     /// Deduplication statistics.

@@ -1,0 +1,26 @@
+---
+source: crates/jennydb-cli/tests/commands.rs
+expression: imported
+---
+{
+  "commit": "[id]",
+  "count": 3,
+  "nodes": [
+    {
+      "id": "[id]",
+      "short_id": "[short]",
+      "deduped": false
+    },
+    {
+      "id": "[id]",
+      "short_id": "[short]",
+      "deduped": false
+    },
+    {
+      "id": "[id]",
+      "short_id": "[short]",
+      "deduped": false
+    }
+  ],
+  "truncated": false
+}

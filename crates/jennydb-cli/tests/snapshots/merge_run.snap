@@ -1,0 +1,10 @@
+---
+source: crates/jennydb-cli/tests/commands.rs
+expression: "ok(u, &[\"merge\", \"run\", \"agents/t/work\", \"--into\", \"agents/t/other\"])"
+---
+{
+  "outcome": "fast_forward",
+  "head": "[id]",
+  "new_nodes": 7,
+  "conflicts": []
+}

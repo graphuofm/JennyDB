@@ -1,0 +1,8 @@
+---
+source: crates/jennydb-cli/tests/commands.rs
+expression: "ok(u, &[\"branch\", \"protect\", \"agents/t/other\"])"
+---
+{
+  "branch": "agents/t/other",
+  "protected": true
+}

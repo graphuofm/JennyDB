@@ -1,0 +1,12 @@
+---
+source: crates/jennydb-cli/tests/commands.rs
+expression: "ok(u, &[\"merge\", \"status\", &request_id])"
+---
+{
+  "request_id": 1,
+  "source": "agents/t/work",
+  "target": "main",
+  "status": "done",
+  "result_commit": "[id]",
+  "error": null
+}

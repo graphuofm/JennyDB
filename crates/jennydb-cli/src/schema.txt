@@ -1,0 +1,47 @@
+JennyDB schema (schema "jennydb"). Everything here can be queried with plain SQL.
+
+FUNCTIONS (a "ref" is a branch or tag name, or a commit id in hex, 8 digits or more)
+  jennydb.nodes_at(ref)            -> rows of jennydb.nodes visible at ref
+  jennydb.path_at(ref, path)       -> id of the node a named path points at, or NULL
+  jennydb.paths_at(ref)            -> (path, node_id) for every path set at ref
+  jennydb.diff(a, b)               -> (change, node_id, path, a_node, b_node);
+                                      change is 'only_in_a', 'only_in_b' or 'path'
+  jennydb.log(ref, n)              -> (id, author, message, generation, created_at, parents), newest first
+  jennydb.derivation(node, depth)  -> (node_id, depth): the node and what it was derived from
+  jennydb.stats()                  -> (produced_bytes, stored_bytes, dedup_ratio, objects, nodes, commits, refs)
+  jennydb.ancestors(commit)        -> (id, generation) of every commit reachable from commit
+  jennydb.resolve(ref)             -> commit id for a ref name or id prefix, or NULL
+
+EXAMPLES
+  SELECT kind, attrs, payload_size FROM jennydb.nodes_at('main') WHERE kind = 'lemma';
+  SELECT * FROM jennydb.nodes_at('main') WHERE attrs @> '{"verified": true}';
+  SELECT encode(jennydb.path_at('main', 'plan/current'), 'hex');
+  SELECT change, encode(node_id, 'hex'), path FROM jennydb.diff('agents/a17/lemma-42', 'main');
+  SELECT encode(id, 'hex'), author, message FROM jennydb.log('main', 10);
+
+TABLES (ids are 32-byte bytea; use encode(id, 'hex') to print them)
+  nodes          one row per node: id, kind, content_type, payload_tag, payload_id, payload_size,
+                 attrs (jsonb), canonical_key, created_at, db_user
+  node_parents   (child, ord, parent): what a node was derived from, in order
+  commits        id, author, message, generation, idempotency_key, created_at, inserted_at, db_user
+  commit_parents (commit_id, ord, parent_id)
+  commit_adds    (commit_id, node_id): nodes a commit adds
+  commit_retracts(commit_id, node_id): nodes a commit withdraws
+  commit_paths   (commit_id, path, node_id): named paths a commit sets; NULL node_id deletes the path
+  attestations   (node_id, commit_id, agent, model, session, at, db_user): who produced a node
+  refs           name, commit_id, kind ('branch' or 'tag'), protected, legal_hold, owner, expires_at
+  leases         key, holder, acquired_at, expires_at, db_user
+  kv             key, value (jsonb), version, updated_by, updated_at, db_user
+  merge_queue    id, source, source_commit, target, policy, status, error_code, error_detail,
+                 result_commit, enqueued_by, enqueued_at, db_user
+  conflicts      id, merge_commit, target, path, base_node, ours_node, theirs_node, status
+  audit_log      id, ref_name, at, actor, action, old_commit, new_commit, prev_hash, hash
+  objects        id, kind (1 chunk, 2 blob, 3 node, 4 commit), codec (0 raw, 1 zstd), raw_size, data
+  object_refs    (src, dst): which object refers to which
+
+NOTES
+  - db_user is the database role that wrote a row; agents cannot choose it. author, agent,
+    holder and enqueued_by are names the writer stated.
+  - Content is in objects.data, possibly zstd-compressed and split into chunks; read it with
+    `jennydb cat <node>` rather than from SQL.
+  - Write through jennydb (CLI, SDK, MCP), not with INSERT: ids are hashes of the content.

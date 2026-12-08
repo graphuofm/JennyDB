@@ -1,0 +1,21 @@
+---
+source: crates/jennydb-cli/tests/commands.rs
+expression: "ok(u, &[\"path\", \"get\", \"agents/t/work\", \"plan/current\"])"
+---
+{
+  "path": "plan/current",
+  "node": {
+    "id": "[id]",
+    "short_id": "[short]",
+    "kind": "tool_call",
+    "content_type": "application/json",
+    "size": 1529,
+    "attrs": {},
+    "derived_from": [
+      "[id]"
+    ],
+    "canonical_key": null,
+    "preview": "{\"output\":{\"$jref\":\"[id]\",\"$len\":1500},\"tool\":\"search\"}",
+    "created_at": "[time]"
+  }
+}

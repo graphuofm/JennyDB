@@ -333,6 +333,61 @@ impl Store {
         }
     }
 
+    /// Fails early, before any data is uploaded, when a commit to `name` cannot succeed
+    /// because the branch does not exist, is protected, or is a tag. (Whether the caller
+    /// owns the branch is decided by the commit itself.)
+    pub async fn check_committable(&self, name: &str) -> Result<()> {
+        let existing = self.get_ref(name).await?;
+        if existing.protected {
+            return Err(ref_protected(name));
+        }
+        if existing.kind != "branch" {
+            return Err(Error::invalid_argument(
+                "branch",
+                "is a tag; tags cannot be committed to",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Marks a branch as protected: from then on it changes only by merge. For admins
+    /// and the owner of the installation.
+    pub async fn protect_branch(&self, name: &str) -> Result<RefInfo> {
+        let updated = {
+            let client = self.client().await?;
+            client
+                .execute(
+                    "UPDATE jennydb.refs SET protected = true WHERE name = $1 AND kind = 'branch'",
+                    &[&name],
+                )
+                .await
+                .map_err(|e| from_pg(&e))?
+        };
+        let existing = self.get_ref(name).await?;
+        if updated == 1 || existing.protected {
+            Ok(existing)
+        } else {
+            Err(permission_denied(format_args!(
+                "only an admin can protect branch '{name}'"
+            )))
+        }
+    }
+
+    /// The name this connection's writes are attributed to (see `jennydb.caller()`), or
+    /// the login role on a database that is not initialized yet.
+    pub async fn whoami(&self) -> Result<String> {
+        let client = self.client().await?;
+        let row = client
+            .query_one(
+                "SELECT CASE WHEN current_setting('role') IN ('none', 'jennydb_reader', 'jennydb_agent', \
+                        'jennydb_merger', 'jennydb_admin') THEN session_user::text ELSE current_setting('role') END",
+                &[],
+            )
+            .await
+            .map_err(|e| from_pg(&e))?;
+        Ok(row.get(0))
+    }
+
     /// Reads and verifies a commit object. `COMMIT_NOT_FOUND` if there is none.
     pub async fn get_commit(&self, id: &ObjectId) -> Result<CommitInfo> {
         let client = self.client().await?;

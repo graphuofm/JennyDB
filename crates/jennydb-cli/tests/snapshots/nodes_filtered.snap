@@ -1,0 +1,25 @@
+---
+source: crates/jennydb-cli/tests/commands.rs
+expression: "ok(u,\n&[\"nodes\", \"agents/t/work\", \"--kind\", \"lemma\", \"--where\",\nr#\"{\"verified\": true}\"#])"
+---
+{
+  "items": [
+    {
+      "id": "[id]",
+      "short_id": "[short]",
+      "kind": "lemma",
+      "content_type": "text/plain",
+      "size": 9,
+      "attrs": {
+        "steps": 3,
+        "verified": true,
+        "statement": "add_zero"
+      },
+      "derived_from": [],
+      "canonical_key": null,
+      "preview": "n + 0 = n",
+      "created_at": "[time]"
+    }
+  ],
+  "next_cursor": null
+}

@@ -39,7 +39,7 @@ const BATCH_BYTES: usize = 8 << 20;
 const BATCH_ROWS: usize = 5000;
 
 /// What a write did.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct WriteReport {
     /// Objects this call stored.
     pub new_objects: usize,
@@ -51,6 +51,9 @@ pub struct WriteReport {
     pub new_raw_bytes: u64,
     /// Bytes actually stored for them, after compression.
     pub new_stored_bytes: u64,
+    /// The Nodes counted in `new_nodes`. A Node of this call that is not listed was
+    /// already there (deduplicated).
+    pub new_node_ids: Vec<ObjectId>,
 }
 
 fn node_not_found(id: &str) -> Error {
@@ -296,6 +299,7 @@ impl Store {
                 .filter_map(|r| ObjectId::from_slice(r.get::<_, &[u8]>(0)))
                 .collect();
             report.new_nodes += new_ids.len();
+            report.new_node_ids.extend(new_ids.iter().copied());
 
             // Derivation sources, only for the Nodes whose row this transaction wrote.
             let (mut children, mut ords, mut sources): (Vec<&[u8]>, Vec<i16>, Vec<&[u8]>) =

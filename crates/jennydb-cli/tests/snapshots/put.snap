@@ -1,0 +1,16 @@
+---
+source: crates/jennydb-cli/tests/commands.rs
+expression: put
+---
+{
+  "commit": "[id]",
+  "count": 1,
+  "nodes": [
+    {
+      "id": "[id]",
+      "short_id": "[short]",
+      "deduped": false
+    }
+  ],
+  "truncated": false
+}

@@ -1,0 +1,27 @@
+---
+source: crates/jennydb-cli/tests/commands.rs
+expression: "ok(u, &[\"branch\", \"list\", \"--prefix\", \"agents/\"])"
+---
+{
+  "items": [
+    {
+      "name": "agents/t/other",
+      "commit_id": "[id]",
+      "kind": "branch",
+      "protected": false,
+      "owner": "[role]",
+      "expires_at": "[time]",
+      "updated_at": "[time]"
+    },
+    {
+      "name": "agents/t/work",
+      "commit_id": "[id]",
+      "kind": "branch",
+      "protected": false,
+      "owner": "[role]",
+      "expires_at": "[time]",
+      "updated_at": "[time]"
+    }
+  ],
+  "next_cursor": null
+}

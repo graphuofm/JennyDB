@@ -1,0 +1,7 @@
+---
+source: crates/jennydb-cli/tests/commands.rs
+expression: "ok(u, &[\"branch\", \"delete\", \"agents/t/rival\"])"
+---
+{
+  "deleted": "agents/t/rival"
+}

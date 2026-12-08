@@ -128,8 +128,8 @@ fn policy_json(policy: &Policy) -> String {
 /// A gate for merges into one target, as configured in `jennydb.toml`.
 #[derive(Debug, Clone)]
 pub struct GateConfig {
-    /// The target branch the gate applies to.
-    pub target: String,
+    /// The target branch the gate applies to; `None` applies it to every target.
+    pub target: Option<String>,
     pub gate: CommandGate,
 }
 
@@ -236,7 +236,7 @@ impl Worker {
             .config
             .gates
             .iter()
-            .filter(|g| g.target == job.target)
+            .filter(|g| g.target.as_deref().is_none_or(|t| t == job.target))
             .map(|g| &g.gate as &dyn Gate)
             .collect();
         let result = merge(

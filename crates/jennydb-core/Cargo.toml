@@ -24,5 +24,4 @@ ciborium = { workspace = true }
 proptest = { workspace = true }
 # float_roundtrip: without it serde_json parses some floats one ULP off, which would
 # make it useless as the reference implementation in the property tests.
-# preserve_order: keeps the vector files in a readable key order.
-serde_json = { workspace = true, features = ["float_roundtrip", "preserve_order"] }
+serde_json = { workspace = true, features = ["float_roundtrip"] }

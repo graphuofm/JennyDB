@@ -1,0 +1,12 @@
+---
+source: crates/jennydb-cli/tests/commands.rs
+expression: "ok(u, &[\"gc\"])"
+---
+{
+  "dry_run": false,
+  "expired_branches": 0,
+  "commits": 0,
+  "nodes": 0,
+  "objects": 0,
+  "bytes": 0
+}

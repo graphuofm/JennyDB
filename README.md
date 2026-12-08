@@ -35,9 +35,10 @@ What exists today:
 | Writes, commits, branches (deduplicated, safe under concurrency) | done |
 | Queries in plain SQL: `nodes_at`, `path_at`, `diff`, `log`, `derivation`, `stats` | done |
 | Merge: fast-forward, union of nodes, path policies, conflicts, gates, verification of what is merged | done |
-| Merge queue, worker, external gate commands | done (as a library; the `merge-worker` command comes with the full CLI) |
-| Garbage collection | done (as a library; the `gc` command comes with the full CLI) |
-| Full CLI, Python SDK, MCP server | not started |
+| Merge queue, `merge-worker`, external gate commands | done |
+| Garbage collection (`jennydb gc`) | done |
+| Command line: every command, `--json`, exit codes, `jennydb.toml` | done |
+| Python SDK, MCP server | not started |
 
 ## Try what is there
 
@@ -50,6 +51,20 @@ export JENNYDB_URL='postgresql://user:password@host:5432/dbname?sslmode=verify-f
 ./target/release/jennydb init               # creates the jennydb schema and the branch main
 ./target/release/jennydb doctor             # checks the installation, says how to fix problems
 ```
+
+Then, as an agent or by hand:
+
+```sh
+jennydb branch create agents/me/lemma-42                # your own branch, from main
+jennydb put agents/me/lemma-42 --kind lemma --text 'n + 0 = n' --attr verified=true
+jennydb nodes agents/me/lemma-42 --where '{"verified": true}'
+jennydb merge request agents/me/lemma-42                # ask for it to be merged into main
+jennydb merge-worker --once                             # (as the merger role) process the queue
+jennydb log main
+jennydb schema                                          # tables and SQL functions, for writing queries
+```
+
+`jennydb --help` lists every command.
 
 `init` needs a user that may create roles. Without one, `jennydb init --no-roles` works
 but leaves row-level security off; `doctor` will warn about it.

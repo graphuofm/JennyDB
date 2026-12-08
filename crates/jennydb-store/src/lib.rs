@@ -35,7 +35,7 @@ pub use migrate::{
     InitOptions, InitReport, MIGRATIONS, Migration, ROLES_MIGRATION, SCHEMA_VERSION_MAX,
     SCHEMA_VERSION_MIN, SchemaStatus,
 };
-pub use query::{Diff, NodeFilter, NodeInfo, Stats};
+pub use query::{Attestation, Diff, NodeFilter, NodeInfo, Stats};
 pub use write::WriteReport;
 
 /// The result type of every store operation: errors carry a code, a message and a hint.

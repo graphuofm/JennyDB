@@ -1,0 +1,10 @@
+---
+source: crates/jennydb-cli/tests/commands.rs
+expression: "ok(u, &[\"claim\", \"subgoal/lemma-42\", \"--ttl\", \"120\"])"
+---
+{
+  "claimed": true,
+  "key": "subgoal/lemma-42",
+  "holder": "tester",
+  "expires_at": "[time]"
+}

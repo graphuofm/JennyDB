@@ -1,0 +1,23 @@
+---
+source: crates/jennydb-cli/tests/commands.rs
+expression: "ok(u, &[\"diff\", \"agents/t/other\", \"agents/t/work\"])"
+---
+{
+  "only_in_a": [],
+  "only_in_b": [
+    "[id]",
+    "[id]",
+    "[id]",
+    "[id]",
+    "[id]",
+    "[id]",
+    "[id]"
+  ],
+  "path_changes": [
+    {
+      "path": "plan/current",
+      "a": null,
+      "b": "[id]"
+    }
+  ]
+}

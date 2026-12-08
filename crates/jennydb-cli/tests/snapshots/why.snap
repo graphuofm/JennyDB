@@ -1,0 +1,72 @@
+---
+source: crates/jennydb-cli/tests/commands.rs
+expression: "ok(u, &[\"why\", &theorem, \"--depth\", \"3\"])"
+---
+{
+  "tree": [
+    {
+      "node": {
+        "id": "[id]",
+        "short_id": "[short]",
+        "kind": "theorem",
+        "content_type": "text/plain",
+        "size": 13,
+        "attrs": {},
+        "derived_from": [
+          "[id]"
+        ],
+        "canonical_key": null,
+        "preview": "a + b = b + a",
+        "created_at": "[time]"
+      },
+      "depth": 0,
+      "attestations": [
+        {
+          "agent": "tester",
+          "model": "test-model",
+          "session": null,
+          "db_user": "[role]",
+          "commit": "[id]",
+          "at": "[time]"
+        }
+      ]
+    },
+    {
+      "node": {
+        "id": "[id]",
+        "short_id": "[short]",
+        "kind": "lemma",
+        "content_type": "text/plain",
+        "size": 9,
+        "attrs": {
+          "steps": 3,
+          "verified": true,
+          "statement": "add_zero"
+        },
+        "derived_from": [],
+        "canonical_key": null,
+        "preview": "n + 0 = n",
+        "created_at": "[time]"
+      },
+      "depth": 1,
+      "attestations": [
+        {
+          "agent": "tester",
+          "model": "test-model",
+          "session": null,
+          "db_user": "[role]",
+          "commit": "[id]",
+          "at": "[time]"
+        },
+        {
+          "agent": "tester",
+          "model": "test-model",
+          "session": null,
+          "db_user": "[role]",
+          "commit": "[id]",
+          "at": "[time]"
+        }
+      ]
+    }
+  ]
+}

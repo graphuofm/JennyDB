@@ -1,0 +1,9 @@
+---
+source: crates/jennydb-cli/tests/commands.rs
+expression: "ok(u,\n&[\"path\", \"set\", \"agents/t/work\", \"plan/current\", &theorem, \"-m\", \"new plan\"])"
+---
+{
+  "commit": "[id]",
+  "path": "plan/current",
+  "node": "[id]"
+}

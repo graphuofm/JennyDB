@@ -1,0 +1,17 @@
+---
+source: crates/jennydb-cli/tests/commands.rs
+expression: open
+---
+{
+  "items": [
+    {
+      "id": 1,
+      "target": "main",
+      "path": "plan/current",
+      "base_node": "[id]",
+      "ours_node": "[id]",
+      "theirs_node": "[id]",
+      "status": "open"
+    }
+  ]
+}

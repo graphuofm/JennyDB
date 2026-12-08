@@ -1,0 +1,9 @@
+---
+source: crates/jennydb-cli/tests/commands.rs
+expression: "ok(u, &[\"branch\", \"create\", \"agents/t/work\", \"--ttl-days\", \"3\"])"
+---
+{
+  "branch": "agents/t/work",
+  "head": "[id]",
+  "created": true
+}

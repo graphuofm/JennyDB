@@ -1,0 +1,8 @@
+---
+source: crates/jennydb-cli/tests/commands.rs
+expression: "ok(u, &[\"resolve\", &conflict_id, &theorem])"
+---
+{
+  "commit": "[id]",
+  "conflict": 1
+}
