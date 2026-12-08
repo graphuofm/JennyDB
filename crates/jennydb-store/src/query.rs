@@ -295,6 +295,9 @@ impl Store {
             Some(c) => Some(
                 c.split_once(':')
                     .and_then(|(t, id)| Some((t.parse().ok()?, ObjectId::from_hex(id)?)))
+                    // Microseconds between 1970 and the year 10000: what a listing can
+                    // have returned, and what Postgres can turn back into a time.
+                    .filter(|(t, _): &(i64, ObjectId)| (0..=253_402_300_800_000_000).contains(t))
                     .ok_or_else(|| {
                         Error::invalid_argument(
                             "cursor",

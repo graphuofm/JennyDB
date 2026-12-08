@@ -371,9 +371,14 @@ fn short(id: &ObjectId) -> String {
     id.short()
 }
 
-/// The content and content type of one imported line.
+/// The content and content type of one imported line or one fact of `jennydb_put`.
+///
+/// `raw` is the JSON text of `value` as it was written, when the caller has it. JSON
+/// content is then stored from that text, digit for digit: going through a parsed
+/// value would round numbers that a double cannot hold, such as 64-bit ids.
 fn import_content(
     value: &Value,
+    raw: Option<&str>,
     content_type: Option<&str>,
 ) -> Result<(Vec<u8>, Option<String>), Error> {
     let explicit = content_type.map(str::to_owned);
@@ -389,7 +394,8 @@ fn import_content(
             (bytes, explicit)
         }
         Value::Object(_) | Value::Array(_) => (
-            value.to_string().into_bytes(),
+            raw.map_or_else(|| value.to_string(), str::to_owned)
+                .into_bytes(),
             explicit.or(Some("application/json".to_owned())),
         ),
         _ => {
@@ -399,6 +405,15 @@ fn import_content(
             ));
         }
     })
+}
+
+/// One line of an import file with `content` and `attrs` as their original text.
+#[derive(serde::Deserialize)]
+struct ExactLine<'a> {
+    #[serde(borrow, default)]
+    content: Option<&'a serde_json::value::RawValue>,
+    #[serde(borrow, default)]
+    attrs: Option<&'a serde_json::value::RawValue>,
 }
 
 /// Writes prepared nodes and commits them with the given paths; the common tail of
@@ -647,6 +662,14 @@ async fn run(cli: &Cli) -> Result<Output, Error> {
                 let Some((key, value)) = pair.split_once('=') else {
                     return Err(bad_input("attr", "must be key=value"));
                 };
+                // A number that a double cannot hold would be rounded on the way in.
+                if jennydb_core::json::parse(value.as_bytes())
+                    == Err(jennydb_core::json::JsonError::InexactNumber)
+                {
+                    return Err(Error::invalid_attrs(format_args!(
+                        "the value of '{key}' is a number that cannot be stored exactly"
+                    )));
+                }
                 let value =
                     serde_json::from_str(value).unwrap_or_else(|_| Value::String(value.to_owned()));
                 attrs.insert(key.to_owned(), value);
@@ -698,6 +721,9 @@ async fn run(cli: &Cli) -> Result<Output, Error> {
                 };
                 let value: Value =
                     serde_json::from_str(line).map_err(|e| at(format!("not valid JSON ({e})")))?;
+                // The same line again, keeping `content` and `attrs` as written.
+                let exact: ExactLine =
+                    serde_json::from_str(line).map_err(|e| at(format!("not valid JSON ({e})")))?;
                 let Some(object) = value.as_object() else {
                     return Err(at("must be a JSON object".to_owned()));
                 };
@@ -724,13 +750,18 @@ async fn run(cli: &Cli) -> Result<Output, Error> {
                     None | Some(Value::Null) => (None, declared.map(str::to_owned)),
                     Some(value) => {
                         let (bytes, ct) =
-                            import_content(value, declared).map_err(|e| at(e.message))?;
+                            import_content(value, exact.content.map(|r| r.get()), declared)
+                                .map_err(|e| at(e.message))?;
                         (Some(bytes), ct)
                     }
                 };
                 let attrs = match object.get("attrs") {
                     None | Some(Value::Null) => None,
-                    Some(a @ Value::Object(_)) => Some(a.to_string()),
+                    Some(a @ Value::Object(_)) => Some(
+                        exact
+                            .attrs
+                            .map_or_else(|| a.to_string(), |r| r.get().to_owned()),
+                    ),
                     Some(_) => return Err(at("'attrs' must be a JSON object".to_owned())),
                 };
                 let mut derived = Vec::new();
@@ -1341,6 +1372,11 @@ async fn main() -> ExitCode {
         }
     }
     let _ = stdout.flush();
+    if matches!(cli.command, Command::Mcp) {
+        // A read of standard input that is still pending cannot be cancelled, and the
+        // runtime would wait for it. The server has stopped; so does the process.
+        std::process::exit(error.map_or(0, |e| e.code.exit_code()));
+    }
     match error {
         None => ExitCode::SUCCESS,
         Some(e) => ExitCode::from(e.code.exit_code() as u8),

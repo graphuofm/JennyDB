@@ -41,6 +41,13 @@ use crate::error::{connection_failed, from_pool};
 /// holds its own pool and Postgres connections are expensive.
 const POOL_SIZE: usize = 8;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// The whole of making a connection: TCP, TLS, authentication. A server that accepts
+/// the connection and then says nothing must not hang the caller.
+const CREATE_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a statement waits for a lock held by someone else before it fails with a
+/// retryable error. Another database user can hold a row lock or keep a transaction
+/// open for as long as it likes; without a limit, so would every call that meets it.
+pub(crate) const LOCK_TIMEOUT: &str = "120s";
 
 /// How the connection is protected. See the module docs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -481,6 +488,16 @@ impl Store {
         );
         let pool = Pool::builder(manager)
             .max_size(POOL_SIZE)
+            .runtime(deadpool_postgres::Runtime::Tokio1)
+            .create_timeout(Some(CREATE_TIMEOUT))
+            .post_create(deadpool_postgres::Hook::async_fn(|client, _| {
+                Box::pin(async move {
+                    client
+                        .batch_execute(&format!("SET lock_timeout = '{LOCK_TIMEOUT}'"))
+                        .await
+                        .map_err(deadpool_postgres::HookError::Backend)
+                })
+            }))
             .build()
             .map_err(|e| {
                 connection_failed(format_args!("cannot build the connection pool ({e})"))

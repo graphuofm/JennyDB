@@ -363,6 +363,13 @@ async fn an_agent_works_through_a_task() {
     let (code, hint) = fails(&a, "jennydb_branch", json!({ "name": "seed" })).await;
     assert_eq!(code, "REF_EXISTS");
     assert!(hint.contains("omit name"), "{hint}");
+    // Another database role that calls itself a17 finds the name taken. "Omit name" is
+    // what it just did, so the hint says something that helps.
+    let squatted = start(Some(&other_url), Some("a17"), "Test Client").await;
+    let (code, hint) = fails(&squatted, "jennydb_branch", json!({ "task": "lemma-42" })).await;
+    assert_eq!(code, "REF_EXISTS");
+    assert!(hint.contains("different task"), "{hint}");
+    squatted.cancel().await.unwrap();
 
     // ---- save three results that cite their sources -----------------------------------
     let put = json!({
@@ -401,8 +408,25 @@ async fn an_agent_works_through_a_task() {
     );
     snapshot!("mcp_put", saved);
     // The same call again, as after a lost answer: the same commit, nothing new.
-    let retried = ok(&a, "jennydb_put", put).await;
+    let retried = ok(&a, "jennydb_put", put.clone()).await;
     assert_eq!(retried["commit"], saved["commit"]);
+    // The key again with other content is a mistake, and is not reported as saved.
+    let mut other = put.clone();
+    other["nodes"][0]["content"] = json!("Something else entirely.");
+    let (code, hint) = fails(&a, "jennydb_put", other).await;
+    assert_eq!(code, "INVALID_ARGUMENT");
+    assert!(hint.contains("idempotency_key"), "{hint}");
+    let mut elsewhere = put;
+    elsewhere["branch"] = json!("agents/a17/side");
+    assert_eq!(
+        fails(&a, "jennydb_put", elsewhere).await.0,
+        "INVALID_ARGUMENT"
+    );
+    assert_eq!(
+        len(&ok(&a, "jennydb_query", json!({ "ref": "agents/a17/side" })).await["items"]),
+        3,
+        "nothing reached the other branch"
+    );
     assert!(
         retried["nodes"]
             .as_array()
@@ -543,6 +567,25 @@ async fn an_agent_works_through_a_task() {
             .0,
         "INVALID_ARGUMENT"
     );
+    // Text the database cannot store, and a cursor that was never handed out, are the
+    // caller's mistakes, not internal errors.
+    for (tool, arguments) in [
+        ("jennydb_query", json!({ "ref": "ma\u{0}in" })),
+        ("jennydb_query", json!({ "kind": "no\u{0}te" })),
+        ("jennydb_log", json!({ "ref": "\u{0}" })),
+        (
+            "jennydb_branch",
+            json!({ "name": "x", "from": "ma\u{0}in" }),
+        ),
+        (
+            "jennydb_query",
+            json!({ "cursor": format!("9223372036854775807:{r1}") }),
+        ),
+        ("jennydb_query", json!({ "cursor": format!("-5:{r1}") })),
+    ] {
+        let (code, _) = fails(&a, tool, arguments.clone()).await;
+        assert_eq!(code, "INVALID_ARGUMENT", "{tool} {arguments}");
+    }
     // Binary content and content-free facts.
     let extra = ok(
         &a,
@@ -571,6 +614,27 @@ async fn an_agent_works_through_a_task() {
     .await;
     assert_eq!(part["content"], json!({ "base64": "/wD+" }));
     assert_eq!(part["truncated"], true);
+    // Binary content stays base64 even when the part returned would be valid text.
+    let mixed = ok(
+        &a,
+        "jennydb_put",
+        json!({
+            "branch": "agents/a17/side",
+            "nodes": [{ "kind": "blob", "content": { "base64": "JVBERi0xLjQKQUFBQUFBQUFBQUFBQUFBQUFBQUH//v0=" } }],
+        }),
+    )
+    .await;
+    let start_of_it = ok(
+        &a,
+        "jennydb_read",
+        json!({ "node_id": mixed["nodes"][0]["id"], "max_chars": 16 }),
+    )
+    .await;
+    assert_eq!(
+        start_of_it["content"],
+        json!({ "base64": "JVBERi0xLjQKQUFB" })
+    );
+    assert_eq!(start_of_it["truncated"], true);
     let marker = ok(
         &a,
         "jennydb_read",
@@ -767,6 +831,11 @@ async fn an_agent_works_through_a_task() {
         ok(&b, "jennydb_status", json!({})).await["default_branch"],
         made
     );
+    // Choosing a branch afterwards says where the earlier work is.
+    let chosen = ok(&b, "jennydb_branch", json!({ "task": "later" })).await;
+    assert_eq!(chosen["default_branch"], "agents/b22/later");
+    assert!(chosen["note"].as_str().unwrap().contains(made), "{chosen}");
+    assert!(ok(&b, "jennydb_branch", json!({ "task": "more" })).await["note"].is_null());
 
     a.cancel().await.unwrap();
     b.cancel().await.unwrap();
@@ -784,5 +853,100 @@ async fn an_agent_works_through_a_task() {
     );
     c.cancel().await.unwrap();
 
+    // ---- the owner of the database is not given main as a working branch ---------------
+    let owner = start(Some(admin), Some("owner"), "Test Client").await;
+    let (code, hint) = fails(&owner, "jennydb_branch", json!({ "name": "main" })).await;
+    assert_eq!(code, "REF_PROTECTED");
+    assert!(hint.contains("Omit name"), "{hint}");
+    let own = ok(&owner, "jennydb_branch", json!({})).await;
+    assert!(own["branch"].as_str().unwrap().starts_with("agents/owner/"));
+    owner.cancel().await.unwrap();
+
     db.drop().await;
+}
+
+/// Requests that the MCP library would drop without an answer, or answer with a
+/// protocol error, get a tool result with a hint. Raw lines, because no client library
+/// would send them.
+#[test]
+fn malformed_tool_calls_are_answered() {
+    use std::io::{BufRead, BufReader, Write};
+
+    let mut command = Command::new(env!("CARGO_BIN_EXE_jennydb"));
+    for (name, _) in std::env::vars() {
+        if name.starts_with("JENNYDB_") {
+            command.env_remove(name);
+        }
+    }
+    let mut child = command
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("start jennydb mcp");
+    let deep = format!("{}{}", "[".repeat(200), "]".repeat(200));
+    let call = |id: u32, name: &str, arguments: &str| {
+        format!(
+            r#"{{"jsonrpc":"2.0","id":{id},"method":"tools/call","params":{{"name":"{name}","arguments":{arguments}}}}}"#
+        )
+    };
+    let lines = [
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"raw","version":"0"}}}"#.to_owned(),
+        r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#.to_owned(),
+        call(10, "jennydb_put", &format!(r#"{{"nodes":[{{"kind":"x","content":{deep}}}]}}"#)),
+        call(11, "jennydb_query", r#"{"limit":1e999}"#),
+        call(12, "jennydb_put", r#"{"nodes":[{"kind":"x","content":"\ud800"}]}"#),
+        call(13, "jennydb_put", r#"{"nodes":[{"kind":"x","attrs":{"p":170141183460469231731687303715884105727}}]}"#),
+        call(14, "jennydb_status", "[1,2]"),
+        call(15, "jennydb_status", r#""text""#),
+        r#"{"jsonrpc":"2.0","id":16,"method":"tools/call","params":{"arguments":{}}}"#.to_owned(),
+        // In between and afterwards the server still works.
+        call(17, "jennydb_status", "{}"),
+        r#"{"jsonrpc":"2.0","id":18,"method":"tools/list"}"#.to_owned(),
+    ];
+    let mut stdin = child.stdin.take().unwrap();
+    for line in &lines {
+        stdin.write_all(line.as_bytes()).unwrap();
+        stdin.write_all(b"\n").unwrap();
+    }
+    // Invalid UTF-8 cannot be written as a Rust string.
+    let mut bytes = br#"{"jsonrpc":"2.0","id":19,"method":"tools/call","params":{"name":"jennydb_status","arguments":{"x":""#.to_vec();
+    bytes.extend_from_slice(&[0xff, 0xfe]);
+    bytes.extend_from_slice(b"\"}}}\n");
+    stdin.write_all(&bytes).unwrap();
+    stdin.flush().unwrap();
+
+    // Every request with an id is answered, in any order.
+    let mut answers = std::collections::BTreeMap::new();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    while answers.len() < 11 {
+        let mut line = String::new();
+        assert!(
+            stdout.read_line(&mut line).unwrap() > 0,
+            "the server stopped: {answers:?}"
+        );
+        let value: Value = serde_json::from_str(&line).expect("one JSON object per line");
+        answers.insert(value["id"].as_u64().expect("an id"), value);
+    }
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+
+    assert!(answers[&1]["result"]["serverInfo"].is_object());
+    assert_eq!(
+        answers[&18]["result"]["tools"].as_array().unwrap().len(),
+        12
+    );
+    for id in [10, 11, 12, 13, 14, 15, 16, 19] {
+        let result = &answers[&id]["result"];
+        assert_eq!(result["isError"], true, "{id}: {}", answers[&id]);
+        let error = &result["structuredContent"]["error"];
+        assert_eq!(error["code"], "INVALID_ARGUMENT", "{id}");
+        assert!(!error["hint"].as_str().unwrap().is_empty());
+    }
+    // A well-formed call still reaches its tool (which has no database to talk to).
+    assert_eq!(
+        answers[&17]["result"]["structuredContent"]["error"]["code"],
+        "CONNECTION_FAILED"
+    );
 }

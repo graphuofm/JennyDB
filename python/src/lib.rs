@@ -406,6 +406,7 @@ impl Database {
         idempotency_key: Option<String>,
     ) -> PyResult<String> {
         let nodes: Vec<PreparedNode> = buffer.lock().clone();
+        let sent = nodes.len();
         let committed = self.run(py, |db| async move {
             let paths: Vec<(String, Option<String>)> = serde_json::from_str(&paths)
                 .map_err(|e| bad("paths", format_args!("is not valid ({e})")))?;
@@ -443,7 +444,11 @@ impl Database {
                 .await?;
             Ok(commit_json(&commit).to_string())
         })?;
-        buffer.lock().clear();
+        // Only what was committed leaves the buffer: a node put meanwhile stays for the
+        // next commit.
+        let mut buffered = buffer.lock();
+        let sent = sent.min(buffered.len());
+        buffered.drain(..sent);
         Ok(committed)
     }
 

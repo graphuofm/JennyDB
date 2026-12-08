@@ -48,4 +48,4 @@ proptest = "1"
 serde = { version = "1", features = ["derive"] }
 # preserve_order everywhere: without it the key order of JSON output would depend on
 # which other crates happen to be built together (Cargo unifies features).
-serde_json = { version = "1", features = ["preserve_order"] }
+serde_json = { version = "1", features = ["preserve_order", "raw_value"] }

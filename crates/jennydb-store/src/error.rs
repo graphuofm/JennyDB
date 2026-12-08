@@ -21,11 +21,18 @@ use jennydb_core::{Error, ErrorCode};
 /// | `3D000` | database does not exist | `CONNECTION_FAILED` |
 /// | `53300` | too many connections | `CONNECTION_FAILED` |
 /// | `57P01`–`57P03` | server shutting down or starting up | `CONNECTION_FAILED` |
+/// | `55P03`, `57014`, `40P01`, `40001` | lock timeout, cancelled, deadlock | `REF_CONFLICT` (retry) |
+/// | `22021`, `22003`, `22008` | text or number Postgres cannot store | `INVALID_ARGUMENT` |
 pub fn code_for_sqlstate(sqlstate: &str) -> Option<ErrorCode> {
     match sqlstate {
         "42501" => Some(ErrorCode::PermissionDenied),
         "3F000" | "42P01" => Some(ErrorCode::NotInitialized),
         "3D000" | "53300" | "57P01" | "57P02" | "57P03" => Some(ErrorCode::ConnectionFailed),
+        // A lock was not granted in time, the statement was cancelled, or Postgres broke
+        // a deadlock: someone else is in the way, and trying again is the answer.
+        "55P03" | "57014" | "40P01" | "40001" => Some(ErrorCode::RefConflict),
+        // Text Postgres cannot store (a NUL character), or a number or time out of range.
+        "22021" | "22003" | "22008" => Some(ErrorCode::InvalidArgument),
         s if s.starts_with("08") || s.starts_with("28") => Some(ErrorCode::ConnectionFailed),
         _ => None,
     }
@@ -44,6 +51,19 @@ pub fn connection_failed(detail: impl fmt::Display) -> Error {
         ErrorCode::ConnectionFailed,
         format!("Cannot connect to Postgres: {detail}."),
         "Check JENNYDB_URL and that the database is reachable.",
+    )
+}
+
+/// Someone else holds a lock this call needed, and it was not released in time.
+///
+/// SPEC-GAP: section 10 has no code for "busy, try again". `REF_CONFLICT` is the
+/// closest: it is the code of the concurrency group whose remedy is to retry.
+pub fn busy(detail: impl fmt::Display) -> Error {
+    Error::new(
+        ErrorCode::RefConflict,
+        format!("The database is busy: {detail}."),
+        "Another transaction holds a lock (a merge, a garbage collection, or a session \
+         that has not finished). Retry in a moment; writes are safe to retry.",
     )
 }
 
@@ -93,6 +113,15 @@ fn from_sqlstate(sqlstate: &str, message: &str) -> Error {
         Some(ErrorCode::PermissionDenied) => permission_denied(message),
         Some(ErrorCode::NotInitialized) => not_initialized(),
         Some(ErrorCode::ConnectionFailed) => connection_failed(message),
+        Some(ErrorCode::RefConflict) => busy(message),
+        Some(ErrorCode::InvalidArgument) => Error::invalid_argument(
+            "input",
+            if sqlstate == "22021" {
+                "text must not contain the NUL character"
+            } else {
+                "a number or a time is out of range"
+            },
+        ),
         _ => internal(format_args!("{message} (SQLSTATE {sqlstate})")),
     }
 }
@@ -145,6 +174,11 @@ mod tests {
     fn sqlstate_mapping_table() {
         let cases = [
             ("42501", Some(ErrorCode::PermissionDenied)),
+            ("55P03", Some(ErrorCode::RefConflict)),
+            ("57014", Some(ErrorCode::RefConflict)),
+            ("40P01", Some(ErrorCode::RefConflict)),
+            ("22021", Some(ErrorCode::InvalidArgument)),
+            ("22003", Some(ErrorCode::InvalidArgument)),
             ("3F000", Some(ErrorCode::NotInitialized)),
             ("42P01", Some(ErrorCode::NotInitialized)),
             ("08000", Some(ErrorCode::ConnectionFailed)),
@@ -156,7 +190,7 @@ mod tests {
             ("53300", Some(ErrorCode::ConnectionFailed)),
             ("57P03", Some(ErrorCode::ConnectionFailed)),
             ("23505", None),
-            ("40001", None),
+            ("40001", Some(ErrorCode::RefConflict)),
             ("XX000", None),
             ("", None),
         ];

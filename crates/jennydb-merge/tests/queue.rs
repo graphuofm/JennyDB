@@ -602,3 +602,59 @@ async fn requests_are_snapshots_and_abandoned_ones_are_retried() {
     );
     w.db.drop().await;
 }
+
+/// An agent that wants to stop merges into main has nothing to hold on to. Merges used
+/// to queue behind an advisory lock, which any database user can take and keep; they
+/// are serialized by the lock on the target's row, which only a role that may move the
+/// branch can take.
+#[tokio::test]
+async fn an_agent_cannot_stall_merges_into_main() {
+    let Some(w) = world().await else {
+        return;
+    };
+    let fact = branch_with_fact(&w.agent, "agents/a/work", "main", "to be merged", &[]).await;
+    enqueue(&w.agent, "agents/a/work", "main", None, "a")
+        .await
+        .unwrap();
+
+    // The attacker: a second agent role, in a transaction it never finishes.
+    let mut db = w.db;
+    let mallory = db
+        .create_login_role("jdb_mallory", "IN ROLE jennydb_agent")
+        .await;
+    let held = db.connection(Some(&mallory)).await;
+    held.batch_execute(
+        "BEGIN; SELECT pg_advisory_lock(hashtext('jennydb:merge:main')::bigint); \
+         SELECT pg_advisory_xact_lock(hashtext('jennydb:merge:main')::bigint)",
+    )
+    .await
+    .unwrap();
+    // Row locks on main are not for agents: the row is not theirs to update.
+    for strength in ["UPDATE", "NO KEY UPDATE", "SHARE", "KEY SHARE"] {
+        let locked = held
+            .query(
+                &format!("SELECT 1 FROM jennydb.refs WHERE name = 'main' FOR {strength}"),
+                &[],
+            )
+            .await
+            .map(|rows| rows.len());
+        assert!(
+            matches!(locked, Ok(0) | Err(_)),
+            "FOR {strength} locked main: {locked:?}"
+        );
+        if locked.is_err() {
+            // The failed statement ended the transaction; start it again.
+            held.batch_execute("ROLLBACK; BEGIN").await.unwrap();
+        }
+    }
+
+    let worker = Worker::new(w.merger.clone(), quick(WorkerConfig::default()));
+    let processed = tokio::time::timeout(Duration::from_secs(30), worker.run_once())
+        .await
+        .expect("the merge did not wait for the agent")
+        .unwrap();
+    assert!(processed.is_some());
+    assert!(visible(&w.admin, "main").await.contains(&fact));
+    drop(held);
+    db.drop().await;
+}

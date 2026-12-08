@@ -431,19 +431,50 @@ async fn the_same_idempotency_key_returns_the_same_commit() {
     };
 
     let first = store.commit(&who("a17"), &request).await.unwrap();
-    // A retry, even with different content, returns the first commit and writes nothing.
-    let retry = store
-        .commit(
-            &who("a17"),
-            &CommitRequest {
-                adds: &ids,
-                ..request.clone()
-            },
-        )
-        .await
-        .unwrap();
+    // The same request again returns the first commit and writes nothing.
+    let retry = store.commit(&who("a17"), &request).await.unwrap();
     assert_eq!(retry, first);
     assert_eq!(store.get_ref("work").await.unwrap().commit_id, first.id);
+
+    // The key with anything else is a mistake, not a retry: answering it with the first
+    // commit would report as saved what was never committed.
+    store
+        .create_branch("elsewhere", "main", None)
+        .await
+        .unwrap();
+    let paths = [("p".to_owned(), Some(ids[0]))];
+    for different in [
+        CommitRequest {
+            adds: &ids,
+            ..request.clone()
+        },
+        CommitRequest {
+            retracts: &ids[1..],
+            ..request.clone()
+        },
+        CommitRequest {
+            paths: &paths,
+            ..request.clone()
+        },
+        CommitRequest {
+            message: Some("another message"),
+            ..request.clone()
+        },
+        CommitRequest {
+            branch: "elsewhere",
+            ..request.clone()
+        },
+    ] {
+        let error = store.commit(&who("a17"), &different).await.unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidArgument);
+        assert!(error.hint.contains("idempotency_key"), "{}", error.hint);
+    }
+    assert_eq!(store.get_ref("work").await.unwrap().commit_id, first.id);
+    assert_eq!(
+        store.get_ref("elsewhere").await.unwrap().commit_id,
+        first.parents[0],
+        "nothing was committed elsewhere"
+    );
 
     // The key is per author.
     let other = store.commit(&who("b3"), &request).await.unwrap();

@@ -688,3 +688,70 @@ async fn exit_codes_follow_the_spec() {
     std::fs::remove_dir_all(&dir).ok();
     db.drop().await;
 }
+
+/// Numbers that a double cannot hold, such as 64-bit ids, are common in agent
+/// trajectories. Content keeps them digit for digit; attrs, which the database indexes
+/// as JSON, refuse them instead of rounding them.
+#[tokio::test]
+async fn numbers_are_stored_exactly_or_refused() {
+    let Some(db) = TestDb::create().await else {
+        return;
+    };
+    let url = db.conn_string(None);
+    let u = url.as_str();
+    let dir = std::env::temp_dir().join(format!("jennydb-cli-test-{}", db.name));
+    std::fs::create_dir_all(&dir).unwrap();
+    ok(u, &["init"]);
+    ok(u, &["branch", "create", "work"]);
+
+    let exact = r#"{"kind": "event", "content": {"id": 1234567890123456789012, "pi": 3.14159265358979323846, "n": 1.50}}"#;
+    let path = dir.join("exact.jsonl");
+    std::fs::write(&path, exact).unwrap();
+    let imported = ok(u, &["import", "work", path.to_str().unwrap()]);
+    let node = id_of(&imported["nodes"][0]["id"]);
+    let (code, stored) = text(u, &["cat", &node]);
+    assert_eq!(code, 0);
+    assert_eq!(
+        String::from_utf8(stored).unwrap(),
+        r#"{"id": 1234567890123456789012, "pi": 3.14159265358979323846, "n": 1.50}"#,
+        "as written, not rounded"
+    );
+
+    let inexact_attrs = r#"{"kind": "event", "attrs": {"id": 1234567890123456789012}}"#;
+    std::fs::write(&path, inexact_attrs).unwrap();
+    assert_eq!(
+        fails(u, "tester", &["import", "work", path.to_str().unwrap()]),
+        (2, "INVALID_ATTRS".to_owned())
+    );
+    assert_eq!(
+        fails(
+            u,
+            "tester",
+            &[
+                "put",
+                "work",
+                "--kind",
+                "event",
+                "--attr",
+                "id=1234567890123456789012"
+            ]
+        ),
+        (2, "INVALID_ATTRS".to_owned())
+    );
+    // As a string it is fine, and so is a number a double holds.
+    ok(
+        u,
+        &[
+            "put",
+            "work",
+            "--kind",
+            "event",
+            "--attr",
+            r#"id="1234567890123456789012""#,
+            "--attr",
+            "n=42",
+        ],
+    );
+    std::fs::remove_dir_all(&dir).ok();
+    db.drop().await;
+}

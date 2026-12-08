@@ -390,6 +390,10 @@ impl Store {
 
     /// Reads and verifies a commit object. `COMMIT_NOT_FOUND` if there is none.
     pub async fn get_commit(&self, id: &ObjectId) -> Result<CommitInfo> {
+        Ok(CommitInfo::from_commit(*id, self.load_commit(id).await?))
+    }
+
+    async fn load_commit(&self, id: &ObjectId) -> Result<Commit> {
         let client = self.client().await?;
         let row = client
             .query_opt(
@@ -412,10 +416,10 @@ impl Store {
             raw_size.max(0) as usize,
             row.get(3),
         )?;
-        Ok(CommitInfo::from_commit(*id, Commit::decode(&body)?))
+        Commit::decode(&body)
     }
 
-    async fn commit_by_key(&self, author: &str, key: &str) -> Result<Option<CommitInfo>> {
+    async fn commit_by_key(&self, author: &str, key: &str) -> Result<Option<(ObjectId, Commit)>> {
         let row = self
             .client()
             .await?
@@ -429,9 +433,66 @@ impl Store {
             .await
             .map_err(|e| from_pg(&e))?;
         match row.and_then(|r| ObjectId::from_slice(r.get::<_, &[u8]>(0))) {
-            Some(id) => Ok(Some(self.get_commit(&id).await?)),
+            Some(id) => Ok(Some((id, self.load_commit(&id).await?))),
             None => Ok(None),
         }
+    }
+
+    /// The answer to a commit whose idempotency key was used before: the earlier commit,
+    /// if this is the same request again. A key that comes back with other content, or
+    /// for another branch, is a mistake by the caller, and answering it with the earlier
+    /// commit would report work as saved that was not.
+    async fn answer_retry(
+        &self,
+        c: &OneCommit<'_>,
+        author: &str,
+        id: ObjectId,
+        done: Commit,
+    ) -> Result<CommitInfo> {
+        let different = || {
+            Error::invalid_argument(
+                "idempotency_key",
+                "was already used for a different commit; use a new key for new work",
+            )
+        };
+        // The request in the form the stored commit has; its parent, time and
+        // generation are not part of the comparison.
+        let asked = Commit {
+            parents: vec![id],
+            adds: c.adds.to_vec(),
+            retracts: c.retracts.to_vec(),
+            paths: c.paths.to_vec(),
+            author: author.to_owned(),
+            message: c.message.map(str::to_owned),
+            created_at: 0,
+            generation: 1,
+            idempotency_key: c.idempotency_key.map(str::to_owned),
+        }
+        .canonical()?;
+        if asked.adds != done.adds
+            || asked.retracts != done.retracts
+            || asked.paths != done.paths
+            || asked.message != done.message
+        {
+            return Err(different());
+        }
+        // ...and it was made on this branch.
+        let head = self.get_ref(c.branch).await?.commit_id;
+        let on_branch: bool = {
+            let client = self.client().await?;
+            client
+                .query_one(
+                    "SELECT EXISTS (SELECT 1 FROM jennydb.ancestors($1::bytea) a WHERE a.id = $2::bytea)",
+                    &[&head.as_bytes().as_slice(), &id.as_bytes().as_slice()],
+                )
+                .await
+                .map_err(|e| from_pg(&e))?
+                .get(0)
+        };
+        if !on_branch {
+            return Err(different());
+        }
+        Ok(CommitInfo::from_commit(id, done))
     }
 
     /// Commits to a branch (SPEC 6.2). Returns the new head.
@@ -464,12 +525,6 @@ impl Store {
             )?),
             None => None,
         };
-        if let Some(key) = &key
-            && let Some(done) = self.commit_by_key(&author, key).await?
-        {
-            return Ok(done);
-        }
-
         let dedup = |ids: &[ObjectId]| {
             let mut v = ids.to_vec();
             v.sort_unstable();
@@ -493,6 +548,22 @@ impl Store {
         }
 
         let last = parts.len() - 1;
+        if let Some(key) = &key
+            && let Some((id, done)) = self.commit_by_key(&author, key).await?
+        {
+            // The key is carried by the last part.
+            let (part_adds, part_retracts) = parts[last];
+            let asked = OneCommit {
+                branch: request.branch,
+                adds: part_adds,
+                retracts: part_retracts,
+                paths: request.paths,
+                message: request.message,
+                idempotency_key: Some(key),
+                expected_head: None,
+            };
+            return self.answer_retry(&asked, &author, id, done).await;
+        }
         let mut head = None;
         for (i, (part_adds, part_retracts)) in parts.into_iter().enumerate() {
             let is_last = i == last;
@@ -672,8 +743,8 @@ impl Store {
                 if duplicate_key && let Some(key) = c.idempotency_key {
                     drop(tx);
                     drop(client);
-                    if let Some(done) = self.commit_by_key(author, key).await? {
-                        return Ok(done);
+                    if let Some((id, done)) = self.commit_by_key(author, key).await? {
+                        return self.answer_retry(c, author, id, done).await;
                     }
                 }
                 return Err(from_pg(&e));

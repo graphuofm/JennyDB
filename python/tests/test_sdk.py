@@ -716,3 +716,114 @@ def test_the_readme_example(db, url, monkeypatch):
     assert db2.get(n).derived_from == sorted([lemma_a.id, lemma_b.id])
     assert db2.stats().dedup_ratio is not None
     assert json.dumps(db2.read(n)) == json.dumps(lean_source)
+
+
+# ---- found by review -------------------------------------------------------------------
+
+
+def test_an_idempotency_key_is_for_one_commit(db):
+    br = db.branch(task="t")
+    br.put("note", "first")
+    first = br.commit("m", idempotency_key="k")
+    # The key with other content is a mistake: nothing is reported as saved, and the
+    # buffer is kept so the work is not lost.
+    other = br.put("note", "second")
+    with pytest.raises(jennydb.InvalidArgument) as raised:
+        br.commit("m", idempotency_key="k")
+    assert "idempotency_key" in raised.value.hint
+    assert len(br._buffer) == 1
+    assert br.head() == first
+    second = br.commit("m", idempotency_key="k2")
+    assert [n.id for n in br.nodes(limit=1).items] == [other.id]
+    assert second.parents == [first.id]
+    # And for one branch.
+    elsewhere = db.branch(task="u")
+    elsewhere.put("note", "first")
+    with pytest.raises(jennydb.InvalidArgument):
+        elsewhere.commit("m", idempotency_key="k")
+
+
+def test_a_lease_block_is_exclusive_within_one_database(db, url):
+    other = jennydb.connect(url, agent="b22")
+    with db.lease("job"):
+        with pytest.raises(jennydb.LeaseHeld):
+            with db.lease("job"):
+                raise AssertionError("not reached")
+        # The failed inner block did not give the lease away.
+        assert other.claim("job") is None
+        entered = []
+
+        def second_thread():
+            try:
+                with db.lease("job"):
+                    entered.append("entered")
+            except jennydb.LeaseHeld:
+                entered.append("refused")
+
+        thread = threading.Thread(target=second_thread)
+        thread.start()
+        thread.join(timeout=30)
+        assert entered == ["refused"]
+        with db.lease("another job"):
+            pass
+    with db.lease("job"):
+        pass
+
+
+def test_wrong_arguments_are_jennydb_errors(db):
+    br = db.branch(task="t")
+    with pytest.raises(jennydb.InvalidArgument):
+        br.nodes(limit=-1)
+    with pytest.raises(jennydb.InvalidArgument):
+        db.log(limit=-5)
+    with pytest.raises(jennydb.InvalidArgument):
+        db.log(limit="many")
+    with pytest.raises(jennydb.InvalidArgument):
+        db.claim("k", ttl_seconds=-1)
+    with pytest.raises(jennydb.InvalidArgument):
+        br.put("note", "lone surrogate \ud800")
+    with pytest.raises(jennydb.InvalidArgument):
+        br.put("note", {"text": "lone surrogate \ud800"})
+    with pytest.raises(jennydb.InvalidArgument):
+        br.put("note", "x", attrs={"k": "\ud800"})
+    with pytest.raises(jennydb.InvalidArgument):
+        db.checkout("bad\ud800name")
+    with pytest.raises(jennydb.InvalidArgument):
+        db.log("ma\x00in")
+    assert len(br._buffer) == 0
+
+
+def test_a_database_is_not_used_after_fork(db):
+    import os
+
+    if not hasattr(os, "fork"):
+        pytest.skip("no fork on this platform")
+    br = db.branch(task="t")
+    pid = os.fork()
+    if pid == 0:
+        # The child: every call must fail at once instead of hanging.
+        code = 1
+        try:
+            try:
+                db.log()
+            except jennydb.ConnectionFailed as e:
+                code = 0 if "jennydb.connect()" in e.hint else 2
+            try:
+                br.head()
+                code = 3
+            except jennydb.ConnectionFailed:
+                pass
+        finally:
+            os._exit(code)
+    _, status = os.waitpid(pid, 0)
+    assert os.WEXITSTATUS(status) == 0
+    assert db.log(), "the parent is unaffected"
+
+
+def test_times_outside_what_datetime_can_hold():
+    from jennydb import _time
+
+    assert _time(None) is None
+    assert _time(0).year == 1970
+    assert _time(8_640_000_000_000_000).year == 9999  # the latest time the format allows
+    assert _time(-(10**18)).year == 1

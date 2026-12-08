@@ -22,7 +22,8 @@
 //!
 //! SPEC-GAP: the spec deletes in batches of 10000 rows. Mark and sweep here are one
 //! transaction under one lock, so batches would not shorten anything; the deletes are
-//! single statements. Run the collector off-peak: writers pause while it runs.
+//! single statements. Run the collector off-peak: writers pause while it runs, and a
+//! writer that has waited two minutes fails with an error that says to retry.
 
 use std::time::Duration;
 
@@ -42,7 +43,13 @@ pub const DEFAULT_GRACE: Duration = Duration::from_secs(24 * 3600);
 /// (Agents cannot use `LOCK TABLE`: that needs a table-level right they deliberately do
 /// not have.)
 #[doc(hidden)]
-pub const WRITER_GUARD: &str = "INSERT INTO jennydb.objects (id, kind, codec, raw_size, data) \
+///
+/// It also bounds how long this transaction waits for any lock (the session default
+/// set when a connection is made does not survive every connection pooler): a writer
+/// that meets a long collection, or a row someone else keeps locked, fails with an
+/// error that says to retry instead of waiting without end.
+pub const WRITER_GUARD: &str = "SET LOCAL lock_timeout = '120s'; \
+     INSERT INTO jennydb.objects (id, kind, codec, raw_size, data) \
      SELECT NULL::bytea, 1::smallint, 0::smallint, 0, ''::bytea WHERE false";
 
 /// What a collection removed, or for a dry run would remove.

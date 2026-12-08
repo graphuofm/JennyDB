@@ -285,6 +285,25 @@ ALTER TABLE jennydb.objects ADD CONSTRAINT objects_raw_size_matches
 ALTER TABLE jennydb.objects ADD CONSTRAINT objects_chunk_size
   CHECK (kind <> 1 OR raw_size <= 65536);
 
+-- Times that clients write must be real times. 'infinity' cannot be turned into a number,
+-- so a single such row would make every listing that includes it fail for everyone; and
+-- a time after the year 9999 cannot be represented by every client.
+ALTER TABLE jennydb.refs ADD CONSTRAINT refs_times_in_range CHECK (
+  (expires_at IS NULL OR (expires_at >= timestamptz '1970-01-01 00:00:00+00'
+                          AND expires_at <= timestamptz '9999-12-31 23:59:59+00'))
+  AND updated_at >= timestamptz '1970-01-01 00:00:00+00'
+  AND updated_at <= timestamptz '9999-12-31 23:59:59+00');
+ALTER TABLE jennydb.leases ADD CONSTRAINT leases_times_in_range CHECK (
+  expires_at >= timestamptz '1970-01-01 00:00:00+00'
+  AND expires_at <= timestamptz '9999-12-31 23:59:59+00'
+  AND acquired_at >= timestamptz '1970-01-01 00:00:00+00'
+  AND acquired_at <= timestamptz '9999-12-31 23:59:59+00');
+ALTER TABLE jennydb.kv ADD CONSTRAINT kv_times_in_range CHECK (
+  updated_at >= timestamptz '1970-01-01 00:00:00+00'
+  AND updated_at <= timestamptz '9999-12-31 23:59:59+00');
+-- The time of a commit is part of the commit object, whose format allows later years.
+ALTER TABLE jennydb.commits ADD CONSTRAINT commits_time_is_finite CHECK (isfinite(created_at));
+
 -- A commit is immutable once its transaction ends: its parents, adds, retracts, paths
 -- and attestations can only be written by the transaction that creates the commit.
 -- Without this, anyone who may insert into these tables could add rows to a commit that

@@ -80,6 +80,13 @@ JennyDB does not use extensions. So:
   wrote it, and honest writers of the same id get `CORRUPT_OBJECT` naming that role.
 - **The key-value store is shared.** Any agent may write any key; the version check
   prevents lost updates, not unwanted ones.
+- **An agent can make others wait, for a while.** A row an agent may write (a key of the
+  shared key-value store, a lease of its own role, a branch name it has inserted in a
+  transaction it keeps open) blocks other writers of that row. Nothing waits without
+  end: every connection has a lock timeout of two minutes, after which the caller gets
+  an error that says to retry, and an MCP tool call is limited to five minutes. Merges
+  into a branch cannot be blocked this way: they are serialized by the lock on the
+  branch's row, which only a role that may move the branch can take.
 - **Storage can be spent.** An agent can write a lot of data, and can keep its own
   branches alive. Use Postgres quotas and monitoring.
 - **The owner is trusted.** The owner can disable triggers and edit any table, including
@@ -105,6 +112,10 @@ protected branch, deletes a branch, changes who owns one or collects garbage.
   its own login role if you need to tell them apart for certain.
 - **One role per agent keeps branches apart.** Agents that share a login role can write
   each other's branches: to the database they are the same.
+- **Requests are checked before they are parsed as MCP.** A tool call that is not
+  acceptable JSON (too deeply nested, a number a double cannot hold, invalid Unicode,
+  duplicate keys) is answered with an error and a hint, never dropped and never
+  silently altered.
 - **Gate commands come from the local configuration**, never from a tool call or from
   the database. A direct merge into an unprotected branch of the agent's own runs the
   gates configured in the `jennydb.toml` the server was started with.

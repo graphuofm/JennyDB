@@ -103,7 +103,7 @@ expression: value
         },
         "idempotency_key": {
           "type": "string",
-          "description": "Any unique string. Retrying a call with the same key returns the first result instead of committing twice."
+          "description": "Any unique string. Retrying the same call with the same key returns the first result instead of committing twice. Use a new key for new work."
         }
       },
       "required": [

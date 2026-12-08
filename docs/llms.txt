@@ -44,7 +44,9 @@ concepts, the workflow and every tool.
 5. When a piece of work is done, submit it: jennydb_merge. Follow the request with
    jennydb_merge_status.
 
-All writes are safe to retry. Every result is an envelope:
+All writes are safe to retry. An idempotency_key belongs to one commit: use the same
+key to retry the same call, and a new key for new work. Numbers that do not fit a
+double (such as 64-bit ids) must be sent as strings. Every result is an envelope:
 
     {"ok": true, "data": ...}
     {"ok": false, "error": {"code": "...", "message": "...", "hint": "..."}}
@@ -106,6 +108,8 @@ The ones you are most likely to meet:
 - NODE_NOT_FOUND / AMBIGUOUS_ID: check the id with jennydb_query; use a longer prefix.
 - INVALID_ARGUMENT: the hint names the field and what is wrong with it.
 - PAYLOAD_TOO_LARGE: split the call into batches of at most 100 facts and 16 MiB.
+- REF_CONFLICT: someone else changed what you were changing, or the database was
+  busy. Read again if the hint says so, then retry.
 - GATE_REJECTED: a check refused your merge; the hint says which fact and why. Fix it
   on your branch and submit again.
 

@@ -585,12 +585,10 @@ async fn merge_once(
     tx.batch_execute(jennydb_store::WRITER_GUARD)
         .await
         .map_err(pg)?;
-    tx.execute(
-        "SELECT pg_advisory_xact_lock(hashtext('jennydb:merge:' || $1)::bigint)",
-        &[&target],
-    )
-    .await
-    .map_err(pg)?;
+    // Merges into one target run one at a time because each locks the target's row
+    // below. Not an advisory lock: any database user can take one of those and keep
+    // it, and with it every merge into the branch. A row of `refs` can only be locked
+    // by a role that may move the branch.
 
     // The target, locked. Row-level security hides rows the caller may not move.
     let locked = tx
@@ -953,12 +951,6 @@ pub async fn resolve_conflict(
             ));
         }
     }
-    tx.execute(
-        "SELECT pg_advisory_xact_lock(hashtext('jennydb:merge:' || $1)::bigint)",
-        &[&target],
-    )
-    .await
-    .map_err(pg)?;
     let locked = tx
         .query_opt(
             "SELECT commit_id::bytea FROM jennydb.refs WHERE name = $1 FOR UPDATE",

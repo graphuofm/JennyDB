@@ -667,3 +667,72 @@ async fn doctor_notices_missing_safeguards() {
     );
     w.db.drop().await;
 }
+
+/// Times that an agent writes are checked. One row with `infinity` in it used to make
+/// every listing that included the row fail, for everyone.
+#[tokio::test]
+async fn times_must_be_real_times() {
+    let Some(w) = world().await else {
+        return;
+    };
+    // By the check constraint, or before it by row-level security.
+    let rejected = |e: tokio_postgres::Error, sql: &str| {
+        let code = e.code().map(|c| c.code().to_owned());
+        assert!(
+            matches!(code.as_deref(), Some("23514" | "42501")),
+            "{sql}\n-> {e}"
+        );
+    };
+    for time in ["infinity", "-infinity", "20000-01-01", "1969-12-31"] {
+        for sql in [
+            format!(
+                "INSERT INTO jennydb.refs (name, commit_id, expires_at) \
+                 VALUES ('agents/alice/zz', {ROOT}, '{time}')"
+            ),
+            format!(
+                "INSERT INTO jennydb.leases (key, holder, expires_at) VALUES ('task', 'm', '{time}')"
+            ),
+        ] {
+            let e = run(&w.db, &w.mallory, &sql).await.expect_err(&sql);
+            rejected(e, &sql);
+        }
+    }
+    // The same for rows the agent already owns.
+    run(
+        &w.db,
+        &w.mallory,
+        &format!(
+            "INSERT INTO jennydb.refs (name, commit_id) VALUES ('agents/m/own', {ROOT}); \
+             INSERT INTO jennydb.leases (key, holder, expires_at) VALUES ('own', 'm', now() + interval '1 hour'); \
+             INSERT INTO jennydb.kv (key, value, updated_by) VALUES ('own', '1', 'm')"
+        ),
+    )
+    .await
+    .unwrap();
+    for sql in [
+        "UPDATE jennydb.refs SET expires_at = 'infinity' WHERE name = 'agents/m/own'",
+        "UPDATE jennydb.refs SET updated_at = 'infinity' WHERE name = 'agents/m/own'",
+        "UPDATE jennydb.leases SET expires_at = 'infinity' WHERE key = 'own'",
+        "UPDATE jennydb.leases SET acquired_at = '-infinity' WHERE key = 'own'",
+        "UPDATE jennydb.kv SET updated_at = 'infinity' WHERE key = 'own'",
+    ] {
+        let e = run(&w.db, &w.mallory, sql).await.expect_err(sql);
+        rejected(e, sql);
+    }
+    let sql = format!(
+        "INSERT INTO jennydb.objects (id, kind, codec, raw_size, data) VALUES ({0}, 4, 0, 1, '\\x00'); \
+         INSERT INTO jennydb.commits (id, author, generation, created_at) VALUES ({0}, 'm', 1, 'infinity')",
+        id(0x77)
+    );
+    let e = run(&w.db, &w.mallory, &sql).await.expect_err(&sql);
+    rejected(e, &sql);
+
+    // Everyone can still list branches and look at leases.
+    let alice = w.db.store_as(&w.alice).await;
+    assert_eq!(
+        alice.list_refs(None, 50, None).await.unwrap().items.len(),
+        2
+    );
+    assert_eq!(alice.lease("own").await.unwrap().unwrap().holder, "m");
+    w.db.drop().await;
+}

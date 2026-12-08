@@ -11,7 +11,10 @@ use std::collections::HashMap;
 use std::hash::{BuildHasher, Hasher};
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
+use base64::Engine;
+use jennydb_core::json::Json;
 use jennydb_core::{Error, ErrorCode, NodeInput, ObjectId, prepare_node};
 use jennydb_merge::{Gate, Outcome};
 use jennydb_store::{CommitRequest, Identity, NodeFilter, NodeInfo, Store};
@@ -59,6 +62,8 @@ const DEFAULT_DIFF_LIMIT: u32 = 50;
 const MAX_DIFF_LIMIT: u32 = 500;
 const DEFAULT_DEPTH: u32 = 5;
 const MAX_DEPTH: u32 = 50;
+/// The longest a tool call may take.
+const CALL_TIMEOUT: Duration = Duration::from_secs(300);
 /// The most entries `jennydb_why` returns.
 const MAX_TREE: usize = 200;
 const MAX_RETRACTS: usize = 1000;
@@ -99,8 +104,8 @@ struct PutArgs {
     nodes: Vec<PutNode>,
     /// A one-line description of this commit.
     message: Option<String>,
-    /// Any unique string. Retrying a call with the same key returns the first result
-    /// instead of committing twice.
+    /// Any unique string. Retrying the same call with the same key returns the first
+    /// result instead of committing twice. Use a new key for new work.
     idempotency_key: Option<String>,
 }
 
@@ -551,10 +556,32 @@ impl Server {
         )
     }
 
+    /// The agent's name as a segment of a branch name.
+    fn agent_segment(who: &Identity) -> String {
+        let agent = segment(&who.agent);
+        if agent.is_empty() {
+            "agent".to_owned()
+        } else {
+            agent
+        }
+    }
+
+    /// The name was made from the agent's own name, and someone else has it. Omitting
+    /// the name, which is what the usual hint suggests, is what just failed.
+    fn taken(e: Error, name: &str) -> Error {
+        if e.code != ErrorCode::RefExists {
+            return e;
+        }
+        Error::new(
+            ErrorCode::RefExists,
+            format!("Branch '{name}' already exists and belongs to another database role."),
+            "Call jennydb_branch with a different task to get a branch of your own.",
+        )
+    }
+
     /// `agents/<agent>/<task>`; the task defaults to today's date.
     fn branch_name(who: &Identity, task: Option<&str>) -> Result<String, Error> {
-        let agent = segment(&who.agent);
-        let agent = if agent.is_empty() { "agent" } else { &agent };
+        let agent = Self::agent_segment(who);
         let task = match task.map(str::trim).filter(|t| !t.is_empty()) {
             None => today(),
             Some(task) => {
@@ -582,7 +609,8 @@ impl Server {
         let (branch, _) = ready
             .store
             .create_branch(&name, "main", Self::ttl_days(ready))
-            .await?;
+            .await
+            .map_err(|e| Self::taken(e, &name))?;
         state.name = Some(branch.name.clone());
         Ok(branch.name)
     }
@@ -677,7 +705,7 @@ impl Server {
             Some(name) => name,
             None => Self::branch_name(&who, None)?,
         };
-        let prefix = format!("agents/{}/", segment(&who.agent));
+        let prefix = format!("agents/{}/", Self::agent_segment(&who));
         let mine = ready.store.list_refs(Some(&prefix), 20, None).await?;
         Ok(json!({
             "agent": who.agent,
@@ -693,14 +721,14 @@ impl Server {
     async fn branch(&self, args: BranchArgs, client: Option<&str>) -> Result<Value, Error> {
         let ready = self.ready().await?;
         let who = self.identity(client);
-        let name = match args
+        let (name, named) = match args
             .name
             .as_deref()
             .map(str::trim)
             .filter(|n| !n.is_empty())
         {
-            Some(name) => name.to_owned(),
-            None => Self::branch_name(&who, args.task.as_deref())?,
+            Some(name) => (name.to_owned(), true),
+            None => (Self::branch_name(&who, args.task.as_deref())?, false),
         };
         let from = args
             .from
@@ -711,20 +739,38 @@ impl Server {
         let (branch, created) = ready
             .store
             .create_branch(&name, from, Self::ttl_days(ready))
-            .await?;
+            .await
+            .map_err(|e| if named { e } else { Self::taken(e, &name) })?;
+        // The owner of the database owns main too. It is still not a working branch:
+        // nothing can be written to it here.
+        if branch.protected {
+            return Err(Error::new(
+                ErrorCode::RefProtected,
+                format!("Branch '{}' is protected.", branch.name),
+                "Omit name to get your own branch (jennydb_branch), then submit it with jennydb_merge.",
+            ));
+        }
         // SPEC 9.4: the default branch is settled by the first call of this tool. Later
         // calls can make more branches; those are used by naming them.
         let mut state = self.default_branch.lock().await;
-        if !state.chosen {
-            state.name = Some(branch.name.clone());
-            state.chosen = true;
-        }
-        Ok(json!({
+        let mut result = json!({
             "branch": branch.name,
             "head": branch.commit_id.to_hex(),
             "created": created,
-            "default_branch": state.name,
-        }))
+        });
+        if !state.chosen {
+            // Writes made before this call, without a branch, went to a branch named
+            // after the date. Say so, or that work is easy to leave behind.
+            if let Some(earlier) = state.name.as_ref().filter(|n| **n != branch.name) {
+                result["note"] = Value::String(format!(
+                    "Your earlier writes without a branch are on {earlier}. Submit that branch too: jennydb_merge with source \"{earlier}\"."
+                ));
+            }
+            state.name = Some(branch.name.clone());
+            state.chosen = true;
+        }
+        result["default_branch"] = json!(state.name);
+        Ok(result)
     }
 
     async fn put(&self, args: PutArgs, client: Option<&str>) -> Result<Value, Error> {
@@ -745,7 +791,7 @@ impl Server {
                 None | Some(Value::Null) => (None, node.content_type.clone()),
                 Some(value) => {
                     let (bytes, content_type) =
-                        crate::import_content(value, node.content_type.as_deref())
+                        crate::import_content(value, None, node.content_type.as_deref())
                             .map_err(|e| at_node(index, e))?;
                     total = total.saturating_add(bytes.len());
                     (Some(bytes), content_type)
@@ -969,9 +1015,12 @@ impl Server {
             }
             Err(_) if full => (render::content(&bytes), false),
             Err(_) => {
-                // Binary content: max_chars counts the base64 characters returned.
+                // Binary content: max_chars counts the base64 characters returned. Always
+                // base64, also when the part that is returned happens to be valid text:
+                // the same fact must not change shape with the length asked for.
                 let keep = (max_chars / 4 * 3).max(3).min(bytes.len());
-                (render::content(&bytes[..keep]), keep < bytes.len())
+                let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes[..keep]);
+                (json!({ "base64": encoded }), keep < bytes.len())
             }
         };
         Ok(json!({ "node": node, "content": content, "truncated": truncated }))
@@ -1240,19 +1289,245 @@ impl ServerHandler for Server {
             .peer
             .peer_info()
             .map(|info| info.client_info.name.clone());
-        let result = self
-            .call(
-                &request.name,
-                request.arguments.unwrap_or_default(),
-                client.as_deref(),
-            )
-            .await;
+        let call = self.call(
+            &request.name,
+            request.arguments.unwrap_or_default(),
+            client.as_deref(),
+        );
+        // No call waits without end. The database has its own, shorter limits; this one
+        // is for whatever they do not cover. Dropping the call closes its transaction.
+        let result = match tokio::time::timeout(CALL_TIMEOUT, call).await {
+            Ok(result) => result,
+            Err(_) => Err(jennydb_store::error::busy(format_args!(
+                "{} did not finish within {} seconds",
+                shorten(&request.name, 64),
+                CALL_TIMEOUT.as_secs()
+            ))),
+        };
         Ok(envelope(result).into())
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Standard input and output
+//
+// Between the client and the MCP library sits a filter that reads each request line
+// first. The library drops a line it cannot parse without answering, and answers some
+// malformed tool calls with a protocol error; a model would then wait, or see an error
+// without a hint. The filter answers those itself, as tool results where it can.
+// ---------------------------------------------------------------------------------------
+
+/// What to do with one line from the client.
+#[derive(Debug, PartialEq)]
+enum Verdict {
+    /// Hand it to the MCP library.
+    Forward,
+    /// Answer with this line instead.
+    Reply(Vec<u8>),
+}
+
+/// A tool result carrying an error envelope, for the request with this id.
+fn tool_error_reply(id: &str, e: &Error) -> Vec<u8> {
+    let envelope = json!({ "ok": false, "error": crate::error_json(e) });
+    let result = json!({
+        "content": [{ "type": "text", "text": envelope.to_string() }],
+        "structuredContent": envelope,
+        "isError": true,
+    });
+    format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{result}}}\n").into_bytes()
+}
+
+fn protocol_error_reply(id: &str, code: i32, message: &str) -> Vec<u8> {
+    let error = json!({ "code": code, "message": message });
+    format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"error\":{error}}}\n").into_bytes()
+}
+
+/// The JSON text of a request id (a number or a plain string) written at `at`, if the
+/// bytes there are `"id": <id>` followed by `,` or `}`; and what follows the id.
+fn id_at(text: &[u8], at: usize) -> Option<(String, &[u8])> {
+    let rest = text.get(at..)?.strip_prefix(b"\"id\"")?;
+    let skip =
+        |bytes: &[u8]| -> usize { bytes.iter().take_while(|b| b.is_ascii_whitespace()).count() };
+    let rest = &rest[skip(rest)..];
+    let rest = rest.strip_prefix(b":")?;
+    let rest = &rest[skip(rest)..];
+    let length = match rest.first()? {
+        b'"' => {
+            let inner = rest[1..]
+                .iter()
+                .take_while(|b| **b != b'"' && **b != b'\\' && **b >= 0x20)
+                .count();
+            (rest.get(1 + inner) == Some(&b'"')).then_some(inner + 2)?
+        }
+        b'-' | b'0'..=b'9' => {
+            let digits = rest[1..].iter().take_while(|b| b.is_ascii_digit()).count();
+            (rest[0] != b'-' || digits > 0).then_some(1 + digits)?
+        }
+        _ => return None,
+    };
+    if length > 200 {
+        return None;
+    }
+    let after = &rest[length..];
+    let after = &after[skip(after)..];
+    matches!(after.first(), Some(b',' | b'}'))
+        .then(|| (String::from_utf8_lossy(&rest[..length]).into_owned(), after))
+}
+
+/// Finds the request id and whether the request is a tool call in a line that could
+/// not be parsed, by looking where JSON-RPC clients write them: before `params`, or as
+/// the last thing in the line.
+fn sniff(line: &[u8]) -> (Option<String>, bool) {
+    const WINDOW: usize = 8192;
+    let find = |haystack: &[u8], needle: &[u8]| -> Option<usize> {
+        haystack.windows(needle.len()).position(|w| w == needle)
+    };
+    let head = &line[..line.len().min(WINDOW)];
+    let head = &head[..find(head, b"\"params\"").unwrap_or(head.len())];
+    let tail = &line[line.len().saturating_sub(256)..];
+    let mut id = None;
+    let mut from = 0;
+    while id.is_none()
+        && let Some(found) = find(&head[from..], b"\"id\"")
+    {
+        id = id_at(head, from + found).map(|(id, _)| id);
+        from += found + 4;
+    }
+    if id.is_none() {
+        // At the end, only an id that closes the request counts: `"id": 7}` and then
+        // nothing. Anything earlier may be part of the arguments.
+        let mut from = 0;
+        while let Some(found) = find(&tail[from..], b"\"id\"") {
+            if let Some((candidate, after)) = id_at(tail, from + found)
+                && after.first() == Some(&b'}')
+                && after[1..].iter().all(u8::is_ascii_whitespace)
+            {
+                id = Some(candidate);
+            }
+            from += found + 4;
+        }
+    }
+    let is_call =
+        find(head, b"\"tools/call\"").is_some() || find(tail, b"\"tools/call\"").is_some();
+    (id, is_call)
+}
+
+fn field<'a>(object: &'a Json, key: &str) -> Option<&'a Json> {
+    match object {
+        Json::Object(entries) => entries.iter().find(|(k, _)| k == key).map(|(_, v)| v),
+        _ => None,
+    }
+}
+
+/// Decides what to do with one line. `oversized`: the line was longer than the limit
+/// and only its beginning is in `line`.
+fn inspect(line: &[u8], oversized: bool) -> Verdict {
+    if oversized {
+        return match sniff(line) {
+            (Some(id), true) => Verdict::Reply(tool_error_reply(
+                &id,
+                &too_large(format_args!(
+                    "The request is longer than {MAX_LINE_BYTES} bytes"
+                )),
+            )),
+            (Some(id), false) => Verdict::Reply(protocol_error_reply(
+                &id,
+                -32600,
+                "The request is too long.",
+            )),
+            // Nothing to answer to.
+            (None, _) => Verdict::Reply(Vec::new()),
+        };
+    }
+    // The strict parser of the format: it refuses what would not survive being stored
+    // (numbers a double cannot hold exactly, duplicate keys, too much nesting), which
+    // the MCP library would accept and silently change.
+    let parsed = match jennydb_core::json::parse(line) {
+        Ok(parsed) => parsed,
+        Err(problem) => {
+            return match sniff(line) {
+                (Some(id), true) => {
+                    let hint = match problem {
+                        jennydb_core::json::JsonError::InexactNumber => {
+                            "Store large or exact numbers as strings."
+                        }
+                        _ => {
+                            "Send valid JSON: finite numbers, valid Unicode text, no duplicate keys, at most 100 levels of nesting."
+                        }
+                    };
+                    let error = Error::new(
+                        ErrorCode::InvalidArgument,
+                        format!(
+                            "Invalid argument 'arguments': the request is not acceptable JSON ({problem})."
+                        ),
+                        format!("Field arguments: {problem}. {hint}"),
+                    );
+                    Verdict::Reply(tool_error_reply(&id, &error))
+                }
+                // Not a tool call, or nothing to answer to: the library decides.
+                _ => Verdict::Forward,
+            };
+        }
+    };
+    if field(&parsed, "method") != Some(&Json::String("tools/call".to_owned())) {
+        return Verdict::Forward;
+    }
+    let id = match field(&parsed, "id") {
+        Some(Json::String(text)) => Value::String(text.clone()).to_string(),
+        Some(Json::Number(n)) if n.fract() == 0.0 && n.abs() < 9.0e15 => format!("{}", *n as i64),
+        // A notification, or an id that is not ours to interpret.
+        _ => return Verdict::Forward,
+    };
+    let params = field(&parsed, "params");
+    let problem = match params.and_then(|p| field(p, "name")) {
+        Some(Json::String(_)) => match params.and_then(|p| field(p, "arguments")) {
+            None | Some(Json::Null | Json::Object(_)) => None,
+            Some(_) => Some(bad("arguments", "must be a JSON object")),
+        },
+        _ => Some(bad("name", "must be the name of a tool")),
+    };
+    match problem {
+        Some(error) => Verdict::Reply(tool_error_reply(&id, &error)),
+        None => Verdict::Forward,
+    }
+}
+
+/// Reads one line of at most `max` bytes (without its newline). A longer line is read
+/// to its end and discarded; what is returned then is its beginning, and `true`.
+async fn read_line<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max: usize,
+) -> std::io::Result<Option<(Vec<u8>, bool)>> {
+    use tokio::io::AsyncBufReadExt;
+    const KEPT: usize = 16 * 1024;
+    let mut line = Vec::new();
+    let mut total = 0usize;
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            return Ok((total > 0).then_some((line, total > max)));
+        }
+        let (chunk, done) = match available.iter().position(|b| *b == b'\n') {
+            Some(at) => (&available[..at], Some(at + 1)),
+            None => (available, None),
+        };
+        total += chunk.len();
+        if total <= max {
+            line.extend_from_slice(chunk);
+        } else if line.len() > KEPT {
+            line.truncate(KEPT);
+        }
+        let used = done.unwrap_or(chunk.len());
+        reader.consume(used);
+        if done.is_some() {
+            return Ok(Some((line, total > max)));
+        }
     }
 }
 
 /// Serves MCP on standard input and output until the client closes them.
 pub async fn serve(settings: Settings) -> Result<(), Error> {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     let failed = |e: &dyn std::fmt::Display| {
         Error::new(
             ErrorCode::Internal,
@@ -1260,17 +1535,74 @@ pub async fn serve(settings: Settings) -> Result<(), Error> {
             "Start `jennydb mcp` from an MCP client; it speaks MCP on standard input and output.",
         )
     };
-    // SPEC 9.4 allows 16 MiB of content in one jennydb_put. As JSON on one line that
-    // can be several times as long (escapes, base64), more than the transport's default
-    // line limit, which is also 16 MiB.
-    let transport = AsyncRwTransport::new_server(tokio::io::stdin(), tokio::io::stdout())
-        .with_max_line_length(MAX_LINE_BYTES);
-    let running = Server::new(settings)
-        .serve(transport)
-        .await
-        .map_err(|e| failed(&e))?;
-    running.waiting().await.map_err(|e| failed(&e))?;
-    Ok(())
+    // client -> filter -> library, and library -> writer <- filter. One task writes
+    // standard output, a whole line at a time, so answers never interleave.
+    let (mut to_library, library_in) = tokio::io::duplex(1 << 20);
+    let (library_out, from_library) = tokio::io::duplex(1 << 20);
+    let (lines, mut outgoing) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
+
+    let writer = tokio::spawn(async move {
+        let mut stdout = tokio::io::stdout();
+        while let Some(line) = outgoing.recv().await {
+            if stdout.write_all(&line).await.is_err() || stdout.flush().await.is_err() {
+                break;
+            }
+        }
+    });
+    let answers = lines.clone();
+    let forward = tokio::spawn(async move {
+        let mut reader = BufReader::new(from_library);
+        loop {
+            let mut line = Vec::new();
+            match reader.read_until(b'\n', &mut line).await {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    if answers.send(line).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+    let filter = tokio::spawn(async move {
+        let mut stdin = BufReader::with_capacity(1 << 16, tokio::io::stdin());
+        // SPEC 9.4 allows 16 MiB of content in one jennydb_put. As JSON on one line
+        // that can be several times as long (escapes, base64).
+        while let Ok(Some((mut line, oversized))) = read_line(&mut stdin, MAX_LINE_BYTES).await {
+            match inspect(&line, oversized) {
+                Verdict::Forward => {
+                    line.push(b'\n');
+                    if to_library.write_all(&line).await.is_err() {
+                        break;
+                    }
+                }
+                Verdict::Reply(reply) => {
+                    if !reply.is_empty() && lines.send(reply).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+        // The client closed standard input: so does the library's.
+        let _ = to_library.shutdown().await;
+    });
+
+    let transport = AsyncRwTransport::new_server(library_in, library_out)
+        .with_max_line_length(MAX_LINE_BYTES + 1);
+    let served = async {
+        let running = Server::new(settings)
+            .serve(transport)
+            .await
+            .map_err(|e| failed(&e))?;
+        running.waiting().await.map_err(|e| failed(&e))?;
+        Ok::<(), Error>(())
+    }
+    .await;
+    // The library is done and has dropped its end: let what it wrote reach the client.
+    filter.abort();
+    let _ = forward.await;
+    let _ = writer.await;
+    served
 }
 
 #[cfg(test)]
@@ -1369,6 +1701,160 @@ mod tests {
             config: None,
         });
         assert_eq!(named.identity(Some("Claude Code")).agent, "a17");
+    }
+
+    fn reply_of(line: &str) -> Value {
+        match inspect(line.as_bytes(), false) {
+            Verdict::Reply(reply) => serde_json::from_slice(&reply).expect("the reply is JSON"),
+            Verdict::Forward => panic!("forwarded: {line}"),
+        }
+    }
+
+    #[test]
+    fn well_formed_requests_go_to_the_library() {
+        for line in [
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}"#,
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"jennydb_status"}}"#,
+            r#"{"jsonrpc":"2.0","id":"a-1","method":"tools/call","params":{"name":"jennydb_put","arguments":{"nodes":[{"kind":"x","content":{"n":0.5,"id":7}}]}}}"#,
+            r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"x","arguments":null}}"#,
+            // Not a tool call: whatever is wrong with it is the library's to answer.
+            r#"{"jsonrpc":"2.0","id":5,"method":"ping","params":{"n":1e999}}"#,
+            "",
+            "not json",
+        ] {
+            assert_eq!(inspect(line.as_bytes(), false), Verdict::Forward, "{line}");
+        }
+    }
+
+    #[test]
+    fn tool_calls_the_library_would_not_answer_are_answered() {
+        let deep = format!(
+            r#"{{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{{"name":"jennydb_put","arguments":{{"nodes":[{{"kind":"x","content":{}{}}}]}}}}}}"#,
+            "[".repeat(200),
+            "]".repeat(200)
+        );
+        let cases: [(&str, &str, &str); 7] = [
+            (
+                r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"jennydb_put","arguments":{"nodes":[{"kind":"x","content":{"p":170141183460469231731687303715884105727}}]}}}"#,
+                "1",
+                "as strings",
+            ),
+            (
+                r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"jennydb_query","arguments":{"limit":1e999}}}"#,
+                "2",
+                "as strings",
+            ),
+            (
+                r#"{"jsonrpc":"2.0","id":"s","method":"tools/call","params":{"name":"jennydb_put","arguments":{"nodes":[{"kind":"x","content":"\ud800"}]}}}"#,
+                "\"s\"",
+                "valid JSON",
+            ),
+            (&deep, "9", "valid JSON"),
+            (
+                r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"jennydb_status","arguments":[1,2]}}"#,
+                "4",
+                "Field arguments",
+            ),
+            (
+                r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"arguments":{}}}"#,
+                "5",
+                "Field name",
+            ),
+            // The id at the end, as some clients write it.
+            (
+                r#"{"jsonrpc":"2.0","method":"tools/call","params":{"name":"x","arguments":{"id":3,"n":1e999}},"id":6}"#,
+                "6",
+                "as strings",
+            ),
+        ];
+        for (line, id, hint) in cases {
+            let reply = reply_of(line);
+            assert_eq!(reply["id"].to_string(), id, "{line}");
+            let envelope = &reply["result"]["structuredContent"];
+            assert_eq!(reply["result"]["isError"], true);
+            assert_eq!(envelope["ok"], false);
+            assert_eq!(envelope["error"]["code"], "INVALID_ARGUMENT", "{line}");
+            assert!(
+                envelope["error"]["hint"].as_str().unwrap().contains(hint),
+                "{line}: {envelope}"
+            );
+            let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+            assert_eq!(&serde_json::from_str::<Value>(text).unwrap(), envelope);
+        }
+        // Invalid UTF-8.
+        let mut line = br#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"x","arguments":{"a":""#.to_vec();
+        line.extend_from_slice(&[0xff, 0xfe]);
+        line.extend_from_slice(br#""}}}"#);
+        assert!(matches!(inspect(&line, false), Verdict::Reply(r) if !r.is_empty()));
+        // Too long: answered if it can be, never forwarded.
+        let start = br#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"jennydb_put","arguments":{"nodes":[{"kind":"x","content":"aaaa"#;
+        let Verdict::Reply(reply) = inspect(start, true) else {
+            panic!("forwarded");
+        };
+        let reply: Value = serde_json::from_slice(&reply).unwrap();
+        assert_eq!(
+            reply["result"]["structuredContent"]["error"]["code"],
+            "PAYLOAD_TOO_LARGE"
+        );
+        assert_eq!(
+            inspect(b"garbage without an id", true),
+            Verdict::Reply(Vec::new())
+        );
+    }
+
+    #[test]
+    fn request_ids_are_found_in_broken_lines() {
+        assert_eq!(
+            sniff(br#"{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"#),
+            (Some("12".into()), true)
+        );
+        assert_eq!(
+            sniff(br#"{"id" : "abc" , "method":"tools/list""#),
+            (Some("\"abc\"".into()), false)
+        );
+        assert_eq!(sniff(br#"{"id":-3}"#), (Some("-3".into()), false));
+        // An "id" inside the arguments is not the request's.
+        assert_eq!(
+            sniff(br#"{"method":"tools/call","params":{"arguments":{"id":5,"x":"#),
+            (None, true)
+        );
+        for not_an_id in [
+            &br#"{"id":{"a":1}}"#[..],
+            br#"{"id":"a"b"}"#,
+            br#"{"id":1.5}"#,
+            br#"{"id":-}"#,
+            br#"{"id":12"#,
+            br#"{"idx":1}"#,
+        ] {
+            assert_eq!(
+                sniff(not_an_id).0,
+                None,
+                "{}",
+                String::from_utf8_lossy(not_an_id)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn lines_are_read_with_a_limit() {
+        let input = b"short\n\nexactly-10\nlonger than ten bytes\nlast".to_vec();
+        let mut reader = tokio::io::BufReader::with_capacity(4, &input[..]);
+        let mut seen = Vec::new();
+        while let Some((line, oversized)) = read_line(&mut reader, 10).await.unwrap() {
+            seen.push((String::from_utf8(line).unwrap(), oversized));
+        }
+        assert_eq!(
+            seen,
+            [
+                ("short".to_owned(), false),
+                (String::new(), false),
+                ("exactly-10".to_owned(), false),
+                ("longer tha".to_owned(), true),
+                ("last".to_owned(), false),
+            ]
+        );
     }
 
     #[test]

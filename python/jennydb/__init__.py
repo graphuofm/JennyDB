@@ -23,6 +23,7 @@ import datetime
 import json
 import os
 import secrets
+import threading
 from typing import (
     Any,
     Dict,
@@ -204,7 +205,12 @@ def _short(id: str) -> str:
 def _time(ms: Optional[int]) -> Optional[datetime.datetime]:
     if ms is None:
         return None
-    return datetime.datetime.fromtimestamp(ms / 1000.0, tz=datetime.timezone.utc)
+    try:
+        return datetime.datetime.fromtimestamp(ms / 1000.0, tz=datetime.timezone.utc)
+    except (OverflowError, OSError, ValueError):
+        # The format allows times that datetime cannot hold (after the year 9999).
+        edge = datetime.datetime.max if ms > 0 else datetime.datetime.min
+        return edge.replace(tzinfo=datetime.timezone.utc)
 
 
 def _invalid(field: str, reason: str) -> Error:
@@ -297,15 +303,19 @@ def _encode(content: Content, content_type: Optional[str]) -> Tuple[Optional[byt
     if content is None:
         return None, content_type
     if isinstance(content, str):
-        return content.encode("utf-8"), content_type or "text/plain"
+        try:
+            return content.encode("utf-8"), content_type or "text/plain"
+        except UnicodeEncodeError:
+            raise _invalid("content", "is not valid Unicode text") from None
     if isinstance(content, (bytes, bytearray, memoryview)):
         return bytes(content), content_type
     if isinstance(content, (dict, list)):
         try:
             text = json.dumps(content, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
-        except (TypeError, ValueError) as e:
+            data = text.encode("utf-8")
+        except (TypeError, ValueError) as e:  # UnicodeEncodeError is a ValueError
             raise _invalid("content", f"cannot be written as JSON ({e})") from None
-        return text.encode("utf-8"), content_type or "application/json"
+        return data, content_type or "application/json"
     raise _invalid("content", "must be str, bytes, dict or list")
 
 
@@ -324,6 +334,41 @@ def _segment(text: str) -> str:
     while "--" in kept:
         kept = kept.replace("--", "-")
     return kept.strip("-")[:64]
+
+
+class _Native:
+    """The native database, with two checks around every call.
+
+    - A ``Database`` does not survive ``fork``: its connections and threads belong to
+      the process that made it, and a call in the child would wait forever.
+    - An argument of the wrong type or range is the caller's mistake, and is reported
+      like every other one.
+    """
+
+    def __init__(self, native: Any) -> None:
+        self._native = native
+        self._pid = os.getpid()
+        #: Keys held through ``Database.lease`` by this object.
+        self.leases: set = set()
+        self.lock = threading.Lock()
+
+    def __getattr__(self, name: str) -> Any:
+        target = getattr(self._native, name)
+        if not callable(target):
+            return target
+
+        def call(*args: Any) -> Any:
+            if os.getpid() != self._pid:
+                raise ConnectionFailed(
+                    "This Database was opened in another process.",
+                    "Call jennydb.connect() in each process; a Database cannot be used after fork.",
+                )
+            try:
+                return target(*args)
+            except (OverflowError, TypeError, UnicodeError) as e:
+                raise _invalid("argument", str(e)) from None
+
+        return call
 
 
 class _GateAdapter:
@@ -410,19 +455,23 @@ class Branch:
     def commit(self, message: Optional[str] = None, *, idempotency_key: Optional[str] = None) -> CommitInfo:
         """Writes everything buffered as one commit.
 
-        Safe to retry: content is stored once, and with ``idempotency_key`` a repeated
-        commit returns the first result. If the commit fails the buffer is kept.
+        Safe to retry: content is stored once, and with ``idempotency_key`` the same
+        commit made again returns the first result. A key belongs to one commit: with
+        other content or on another branch it is refused. If the commit fails the
+        buffer is kept.
         """
+        retracts, paths = list(self._retracts), list(self._paths)
         result = self._native.commit(
             self.name,
             self._buffer,
-            list(self._retracts),
-            json.dumps(self._paths),
+            retracts,
+            json.dumps(paths),
             message,
             idempotency_key,
         )
-        self._retracts.clear()
-        self._paths.clear()
+        # Only what was sent is forgotten.
+        del self._retracts[: len(retracts)]
+        del self._paths[: len(paths)]
         return _commit(json.loads(result))
 
     def discard(self) -> None:
@@ -470,7 +519,7 @@ class Database:
     """A connection pool to one JennyDB database. Thread-safe. Made by :func:`connect`."""
 
     def __init__(self, native: Any) -> None:
-        self._native = native
+        self._native = native if isinstance(native, _Native) else _Native(native)
 
     def __repr__(self) -> str:
         return f"Database(agent={self.agent!r})"
@@ -603,12 +652,25 @@ class Database:
 
     @contextlib.contextmanager
     def lease(self, key: str, *, ttl_seconds: int = 600) -> Iterator[Lease]:
-        """Holds a task key for a ``with`` block. ``LeaseHeld`` if someone else has it."""
-        lease = _lease(json.loads(self._native.claim_or_fail(key, ttl_seconds)))
+        """Holds a task key for a ``with`` block. ``LeaseHeld`` if someone else has it,
+        or if this ``Database`` is already inside a ``with db.lease(key)`` for the same
+        key (in this thread or another): the block is exclusive."""
+        with self._native.lock:
+            if key in self._native.leases:
+                raise LeaseHeld(
+                    f"Lease '{key}' is already held by this Database.",
+                    f"Held by {self.agent} until its with block ends. Pick another task, or check back later.",
+                )
+            self._native.leases.add(key)
         try:
-            yield lease
+            lease = _lease(json.loads(self._native.claim_or_fail(key, ttl_seconds)))
+            try:
+                yield lease
+            finally:
+                self._native.release(key)
         finally:
-            self._native.release(key)
+            with self._native.lock:
+                self._native.leases.discard(key)
 
     def release(self, key: str) -> None:
         """Gives a claim back. Does nothing if you do not hold it."""
