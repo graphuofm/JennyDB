@@ -1,3 +1,6 @@
+# Pinned, so that every developer and CI use the same compiler and lints.
+# Released ids come from optimized builds: bump this deliberately, and run the release
+# test job when you do.
 [toolchain]
-channel = "stable"
+channel = "1.100.1"
 components = ["rustfmt", "clippy"]

@@ -16,6 +16,15 @@ pub const MAX_IDEMPOTENCY_KEY_CHARS: usize = 128;
 /// for any MIME type with parameters.
 pub const MAX_CONTENT_TYPE_BYTES: usize = 255;
 
+/// The Unicode version whose NFC rules are part of the format.
+///
+/// SPEC-GAP: the spec says "NFC" without a Unicode version. Normalization of code points
+/// that are unassigned today can change when a later Unicode version assigns them, which
+/// would give the same text a different id. So the tables are frozen: the
+/// `unicode-normalization` crate is pinned to an exact version, and code points not
+/// assigned in this Unicode version are left as they are.
+pub const UNICODE_VERSION: (u8, u8, u8) = (18, 0, 0);
+
 /// Normalizes to Unicode NFC. Borrows when the input is already normalized.
 pub fn nfc(s: &str) -> Cow<'_, str> {
     if is_nfc(s) {
@@ -78,8 +87,28 @@ pub fn canonical_path(path: &str) -> Result<String, Error> {
     Ok(p.into_owned())
 }
 
+/// Whether a content type means JSON for the purpose of structural splitting (SPEC 4.4):
+/// its essence, the part before any `;` parameters, is `application/json`, compared
+/// without regard to ASCII case. So `application/json; charset=utf-8` qualifies, and
+/// `application/ld+json` or `text/json` do not.
+pub fn is_json_content_type(content_type: &str) -> bool {
+    let essence = content_type.split(';').next().unwrap_or("");
+    essence
+        .trim_matches([' ', '\t'])
+        .eq_ignore_ascii_case("application/json")
+}
+
 /// NFC-normalizes `value` and checks that it has between `min` and `max` characters.
+///
+/// SPEC-GAP: U+0000 is rejected in every text field. Postgres `text` and `jsonb` cannot
+/// store it, so an object containing it could never be written to the query tables.
 pub fn canonical_text(field: &str, value: &str, min: usize, max: usize) -> Result<String, Error> {
+    if value.contains('\0') {
+        return Err(Error::invalid_argument(
+            field,
+            "must not contain the character U+0000",
+        ));
+    }
     let v = nfc(value);
     let chars = v.chars().count();
     if chars < min || chars > max {
@@ -147,6 +176,54 @@ mod tests {
         // 256 decomposed "é" are 768 bytes before NFC and 512 bytes after.
         assert!(canonical_path(&"e\u{301}".repeat(256)).is_ok());
         assert!(canonical_path(&"e\u{301}".repeat(257)).is_err());
+    }
+
+    #[test]
+    fn the_nfc_tables_are_the_frozen_unicode_version() {
+        // If this fails, the unicode-normalization pin moved: that is a format change.
+        assert_eq!(unicode_normalization::UNICODE_VERSION, UNICODE_VERSION);
+    }
+
+    #[test]
+    fn json_content_types() {
+        for yes in [
+            "application/json",
+            "Application/JSON",
+            "application/json; charset=utf-8",
+            "application/json;charset=UTF-8",
+            " application/json ; x=y",
+        ] {
+            assert!(is_json_content_type(yes), "{yes}");
+        }
+        for no in [
+            "application/ld+json",
+            "text/json",
+            "application/jsonl",
+            "application/json5",
+            "json",
+            "",
+            "text/plain; application/json",
+        ] {
+            assert!(!is_json_content_type(no), "{no}");
+        }
+    }
+
+    #[test]
+    fn nul_is_rejected_in_text() {
+        assert_eq!(
+            canonical_text("author", "a\0b", 1, 128).unwrap_err().code,
+            ErrorCode::InvalidArgument
+        );
+        assert_eq!(
+            canonical_path("a/\0").unwrap_err().code,
+            ErrorCode::InvalidPath
+        );
+        assert!(canonical_content_type("text/\0plain").is_err());
+        // Other control characters are fine in free text such as commit messages.
+        assert_eq!(
+            canonical_text("message", "line 1\nline 2\ttabbed", 0, 4096).unwrap(),
+            "line 1\nline 2\ttabbed"
+        );
     }
 
     #[test]

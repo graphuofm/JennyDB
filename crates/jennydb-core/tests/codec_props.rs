@@ -155,6 +155,11 @@ fn arb_commit() -> impl Strategy<Value = Commit> {
         .prop_map(
             |(parents, adds, retracts, paths, author, message, created_at, generation, key)| {
                 let generation = if parents.is_empty() { 0 } else { generation };
+                let generation = generation.min(jennydb_core::commit::MAX_GENERATION);
+                let created_at = created_at.min(jennydb_core::commit::MAX_CREATED_AT_MS);
+                // A node is not added and retracted by the same commit.
+                let retracts: Vec<ObjectId> =
+                    retracts.into_iter().filter(|r| !adds.contains(r)).collect();
                 Commit {
                     parents,
                     adds,
@@ -276,7 +281,12 @@ impl Sloppy<'_> {
 
     fn indefinite(&mut self) -> bool {
         let yes = self.choice() % 8 == 7;
-        self.deviated |= yes;
+        // Written as a branch, not `self.deviated |= yes`: rustc 1.92 to 1.95 miscompile
+        // that form at opt-level 2 and above (a MIR jump-threading bug), which made
+        // these tests fail in release builds only.
+        if yes {
+            self.deviated = true;
+        }
         yes
     }
 
@@ -397,8 +407,14 @@ proptest! {
     }
 
     #[test]
-    fn blob_round_trip(extra in 1u64..65536, chunks in prop::collection::vec(arb_id(), 2..40)) {
-        let blob = Blob { total_len: 65536 + extra, chunks };
+    fn blob_round_trip(chunks in prop::collection::vec(arb_id(), 2..40), fraction in 0.0f64..1.0) {
+        // Any length these chunks could add up to: more than one chunk's worth, more
+        // than (n - 1) minimum-size chunks, at most n full chunks.
+        let n = chunks.len() as u64;
+        let low = (65536).max((n - 1) * 4096) + 1;
+        let high = n * 65536;
+        let total_len = low + ((high - low) as f64 * fraction) as u64;
+        let blob = Blob { total_len, chunks };
         let body = blob.encode().unwrap();
         prop_assert_eq!(Blob::decode(&body).unwrap(), blob);
     }

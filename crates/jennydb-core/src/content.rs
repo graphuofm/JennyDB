@@ -142,6 +142,11 @@ impl Blob {
         if n < 2 || self.total_len > n.saturating_mul(max) {
             return Err("chunk list is too short for the total length".to_owned());
         }
+        // Every chunk but the last is at least the FastCDC minimum, and the last is not
+        // empty, so the content is longer than (n - 1) minimum-size chunks.
+        if self.total_len <= (n - 1).saturating_mul(CDC_MIN_SIZE as u64) {
+            return Err("chunk list is too long for the total length".to_owned());
+        }
         Ok(())
     }
 
@@ -249,8 +254,20 @@ where
             // and stop as soon as the chunks exceed it.
             let hint = blob.total_len.min(PREALLOC_LIMIT as u64) as usize;
             let mut out = Vec::with_capacity(hint);
-            for chunk in &blob.chunks {
-                out.extend_from_slice(&read_chunk(chunk, fetch)?);
+            let last = blob.chunks.len() - 1;
+            for (i, chunk) in blob.chunks.iter().enumerate() {
+                let data = read_chunk(chunk, fetch)?;
+                // The chunker never produces an empty chunk, nor one below its minimum
+                // size except at the very end. Another cut of the same content would be
+                // the same content under a different Blob id.
+                let min = if i == last { 1 } else { CDC_MIN_SIZE };
+                if data.len() < min {
+                    return Err(Error::corrupt(
+                        &reference.id,
+                        "a chunk is smaller than the chunker produces",
+                    ));
+                }
+                out.extend_from_slice(&data);
                 if out.len() as u64 > blob.total_len {
                     break;
                 }
@@ -417,6 +434,11 @@ mod tests {
                 total_len: 2 * 65536 + 1,
                 chunks: vec![id, id],
             },
+            // 30 chunks cannot describe 70000 bytes: 29 of them are at least 4096 bytes.
+            Blob {
+                total_len: 70000,
+                chunks: vec![id; 30],
+            },
         ] {
             assert_eq!(blob.encode().unwrap_err().code, ErrorCode::InvalidArgument);
             let raw = cbor::encode_map(&[
@@ -455,6 +477,38 @@ mod tests {
             Blob::decode(&missing).unwrap_err().code,
             ErrorCode::CorruptObject
         );
+    }
+
+    #[test]
+    fn other_cuts_of_the_same_content_are_rejected_on_read() {
+        // 70000 bytes cut as 1 + 65536 + 4463: readable in principle, but not what the
+        // chunker produces, so it would be a second id for the same content.
+        let data = vec![b'a'; 70000];
+        for parts in [
+            vec![&data[..1], &data[1..65537], &data[65537..]],
+            vec![&data[..65536], &data[65536..], &data[..0]], // an empty last chunk
+        ] {
+            let mut objects = ObjectSet::new();
+            let ids: Vec<ObjectId> = parts
+                .iter()
+                .map(|p| store_content(p, &mut objects).id)
+                .collect();
+            let body = Blob {
+                total_len: 70000,
+                chunks: ids,
+            }
+            .encode()
+            .unwrap();
+            let blob_id = object_id(ObjectType::Blob, &body);
+            let mut map = store(&objects);
+            map.insert(blob_id, body);
+            let r = ContentRef {
+                tag: ContentTag::Blob,
+                id: blob_id,
+            };
+            let e = read_content(&r, &mut fetcher(&map)).unwrap_err();
+            assert_eq!(e.code, ErrorCode::CorruptObject);
+        }
     }
 
     #[test]

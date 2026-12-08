@@ -20,7 +20,7 @@ JennyDB is being built in the open and is **not ready for use**.
 |---|---|
 | Object format | Implemented, **not frozen**. Ids may still change. |
 | Database schema | Migrations exist, **not released**. They may still change. |
-| Permissions | Not finished. Do not give untrusted agents database credentials yet. |
+| Permissions | Hardened and tested, see [docs/security.md](docs/security.md). Merge-time verification is not built yet. |
 | Releases | None. Nothing is published to PyPI or crates.io. |
 | License | Not chosen yet. Until a license is added, the code is here to be read. |
 
@@ -85,6 +85,8 @@ cargo fmt --check && cargo clippy --workspace --all-targets -- -D warnings
 
 Tests run against a real Postgres and fail if it is not reachable. Set
 `JENNYDB_TEST_URL` to use another server; set `JENNYDB_SKIP_PG=1` to skip them.
+
+Security model and deployment checklist: [docs/security.md](docs/security.md).
 
 The byte format is a hard contract once released: the vectors in
 [testdata/vectors](testdata/vectors) pin it, and its fine print is listed in

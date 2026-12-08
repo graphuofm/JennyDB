@@ -6,9 +6,13 @@
 //! - [`Store::connect`]: connection pool, TLS (`sslmode`, `sslrootcert`)
 //! - [`Store::init`]: migrations, root commit, protected `main` (SPEC 5.3)
 //! - [`Store::doctor`]: health checks with concrete fixes
+//! - [`Store::write_nodes`], [`Store::read_node`], [`Store::read_node_content`]: the
+//!   write path and verified reads (SPEC 6.1)
+//! - [`branch`]: branches and commits (SPEC 6.2)
 //! - [`coord`]: task leases and the shared key-value store (SPEC 6.7)
 //! - [`error`]: Postgres error codes mapped to the codes of SPEC section 10
 
+pub mod branch;
 mod conn;
 pub mod coord;
 mod doctor;
@@ -16,7 +20,9 @@ pub mod error;
 mod migrate;
 #[cfg(feature = "testing")]
 pub mod testing;
+mod write;
 
+pub use branch::{CommitInfo, CommitRequest, Identity, Page, RefInfo};
 pub use conn::{Store, TlsMode};
 pub use coord::Lease;
 pub use doctor::{AuditVerification, Check, CheckStatus, DoctorReport};
@@ -25,6 +31,7 @@ pub use migrate::{
     InitOptions, InitReport, MIGRATIONS, Migration, ROLES_MIGRATION, SCHEMA_VERSION_MAX,
     SCHEMA_VERSION_MIN, SchemaStatus,
 };
+pub use write::WriteReport;
 
 /// The result type of every store operation: errors carry a code, a message and a hint.
 pub type Result<T> = std::result::Result<T, jennydb_core::Error>;

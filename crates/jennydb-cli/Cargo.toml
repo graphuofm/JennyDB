@@ -17,7 +17,6 @@ path = "src/main.rs"
 [dependencies]
 jennydb-core = { workspace = true }
 jennydb-store = { workspace = true }
-jennydb-merge = { workspace = true }
 clap = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true }

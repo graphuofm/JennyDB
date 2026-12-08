@@ -18,14 +18,12 @@ unsafe_code = "forbid"
 [workspace.dependencies]
 jennydb-core = { path = "crates/jennydb-core" }
 jennydb-store = { path = "crates/jennydb-store" }
-jennydb-merge = { path = "crates/jennydb-merge" }
 
 blake3 = "1.8"
 ciborium = "0.2.2"
 fastcdc = "=4.0.1"   # frozen: cut points are part of the format (SPEC 4.3)
-hex = "0.4"
-ryu-js = "1.0"
-unicode-normalization = "0.1"
+ryu-js = "=1.0.4"   # frozen: prints every number in JCS output (SPEC 4.4)
+unicode-normalization = "=0.1.26"   # frozen: NFC tables (Unicode 18.0.0) are part of the format (SPEC 4.2)
 zstd = "0.14"
 
 clap = { version = "4.6", features = ["derive", "env"] }
@@ -39,5 +37,4 @@ rustls-native-certs = "0.8"
 webpki-roots = "1"
 
 proptest = "1"
-serde = { version = "1", features = ["derive"] }
 serde_json = "1"

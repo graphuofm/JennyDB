@@ -368,18 +368,32 @@ async fn agents_own_their_branches_and_cannot_touch_main() {
     assert_eq!(moved, 1);
 
     // Row-level security hides other people's rows from writes: zero rows, no error.
-    for sql in [
-        format!("UPDATE jennydb.refs SET commit_id = {root} WHERE name = 'main'"),
-        "DELETE FROM jennydb.refs WHERE name = 'main'".to_owned(),
-    ] {
-        assert_eq!(db.execute_as(&alice, &sql).await.unwrap(), 0, "{sql}");
-    }
-    for sql in [
-        format!("UPDATE jennydb.refs SET commit_id = {root} WHERE name = 'agents/alice/t1'"),
-        "DELETE FROM jennydb.refs WHERE name = 'agents/alice/t1'".to_owned(),
-    ] {
-        assert_eq!(db.execute_as(&mallory, &sql).await.unwrap(), 0, "{sql}");
-    }
+    let move_main = format!("UPDATE jennydb.refs SET commit_id = {root} WHERE name = 'main'");
+    assert_eq!(db.execute_as(&alice, &move_main).await.unwrap(), 0);
+    let move_hers =
+        format!("UPDATE jennydb.refs SET commit_id = {root} WHERE name = 'agents/alice/t1'");
+    assert_eq!(db.execute_as(&mallory, &move_hers).await.unwrap(), 0);
+
+    // Agents have no DELETE on the table at all (it would also let them lock it); they
+    // delete through jennydb.delete_ref, which only removes the caller's own branches.
+    let e = db
+        .execute_as(
+            &alice,
+            "DELETE FROM jennydb.refs WHERE name = 'agents/alice/t1'",
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(from_pg(&e).code, ErrorCode::PermissionDenied);
+    assert!(
+        !db.query_as(&alice, "SELECT jennydb.delete_ref('main')")
+            .await,
+        "main is protected"
+    );
+    assert!(
+        !db.query_as(&mallory, "SELECT jennydb.delete_ref('agents/alice/t1')")
+            .await,
+        "not hers"
+    );
 
     // Creating a protected branch, a tag, or a branch owned by someone else is refused.
     for sql in [
@@ -420,14 +434,14 @@ async fn agents_own_their_branches_and_cannot_touch_main() {
         assert!(e.as_db_error().is_some(), "{sql}: {e}");
     }
 
-    assert_eq!(
-        db.execute_as(
-            &alice,
-            "DELETE FROM jennydb.refs WHERE name = 'agents/alice/t1'"
-        )
-        .await
-        .unwrap(),
-        1
+    assert!(
+        db.query_as(&alice, "SELECT jennydb.delete_ref('agents/alice/t1')")
+            .await
+    );
+    assert!(
+        db.query("SELECT 1 FROM jennydb.refs WHERE name = 'agents/alice/t1'")
+            .await
+            .is_empty()
     );
     db.drop().await;
 }
@@ -456,12 +470,10 @@ async fn the_audit_log_records_who_and_verifies_in_any_session() {
     )
     .await
     .unwrap();
-    db.execute_as(
-        &alice,
-        "DELETE FROM jennydb.refs WHERE name = 'agents/alice/t'",
-    )
-    .await
-    .unwrap();
+    assert!(
+        db.query_as(&alice, "SELECT jennydb.delete_ref('agents/alice/t')")
+            .await
+    );
     // An admin acting through SET ROLE is recorded as that role, as current_user would be.
     db.admin_sql(&format!(
         "SET ROLE {alice}; INSERT INTO jennydb.refs (name, commit_id) VALUES ('agents/alice/u', {root}); RESET ROLE"

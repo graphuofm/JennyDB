@@ -107,7 +107,7 @@ def node(i, e, expect_split):
     if "canonical_key" in i: m[6] = H(i["canonical_key"])
     return cb(m)
 for n, sp in [("node_minimal", False), ("node_full", True), ("node_plain_content", False), ("node_json_split", True),
-              ("node_json_split_blob", True), ("node_json_not_split", False), ("node_nfc", False), ("node_ordered", False)]:
+              ("node_json_split_blob", True), ("node_json_content_type_parameters", True), ("node_json_not_split", False), ("node_nfc", False), ("node_ordered", False)]:
     v = load(n); body = node(v["input"], v["expected"], sp)
     check(n + " body", body.hex(), v["expected"]["body_hex"]); check(n + " id", oid(3, body), v["expected"]["id"])
 print("all", ok, "independent checks passed")

@@ -7,7 +7,7 @@
 use crate::content::{ContentRef, ObjectSet, PendingObject, read_content, store_content};
 use crate::error::Error;
 use crate::id::{ObjectId, ObjectType, object_id};
-use crate::node::{JSON_CONTENT_TYPE, Node, Payload, PayloadEncoding};
+use crate::node::{Node, Payload, PayloadEncoding};
 use crate::split::{restore_json, split_json};
 use crate::text;
 
@@ -74,9 +74,12 @@ pub fn prepare_node(input: &NodeInput<'_>) -> Result<PreparedNode, Error> {
     let payload = match input.content {
         None => None,
         Some(raw) => {
-            // SPEC-GAP: "content_type is application/json" is an exact match; a type
-            // with parameters (e.g. "; charset=utf-8") is stored as plain bytes.
-            let split = if input.split_json && content_type.as_deref() == Some(JSON_CONTENT_TYPE) {
+            // SPEC-GAP: "content_type is application/json" means its essence: parameters
+            // such as "; charset=utf-8" and ASCII case are ignored.
+            let is_json = content_type
+                .as_deref()
+                .is_some_and(text::is_json_content_type);
+            let split = if input.split_json && is_json {
                 split_json(raw, &mut objects)
             } else {
                 None
@@ -302,7 +305,7 @@ mod tests {
                 ..base.clone()
             },
             NodeInput {
-                content_type: Some("application/json; charset=utf-8"),
+                content_type: Some("application/ld+json"),
                 ..base.clone()
             },
             NodeInput {
@@ -322,6 +325,27 @@ mod tests {
                 raw.as_bytes(),
                 "bytes come back untouched"
             );
+        }
+    }
+
+    #[test]
+    fn json_content_types_with_parameters_are_split_too() {
+        let raw = format!(r#"{{ "s": "{}" }}"#, "x".repeat(2000));
+        for ct in ["application/json; charset=utf-8", "Application/JSON"] {
+            let p = prepare_node(&NodeInput {
+                content: Some(raw.as_bytes()),
+                content_type: Some(ct),
+                ..NodeInput::new("fact")
+            })
+            .unwrap();
+            let payload = p.node.payload.as_ref().unwrap();
+            assert_eq!(payload.encoding, PayloadEncoding::JsonSplit, "{ct}");
+            assert_eq!(
+                payload.content_type(),
+                ct,
+                "the content type is kept as written"
+            );
+            assert_eq!(p.objects.len(), 3);
         }
     }
 

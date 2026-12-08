@@ -709,9 +709,6 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 [[package]]
 name = "jennydb-bench"
 version = "0.1.0"
-dependencies = [
- "jennydb-core",
-]
 
 [[package]]
 name = "jennydb-cli"
@@ -719,7 +716,6 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "jennydb-core",
- "jennydb-merge",
  "jennydb-store",
  "serde_json",
  "tokio",
@@ -742,10 +738,6 @@ dependencies = [
 [[package]]
 name = "jennydb-merge"
 version = "0.1.0"
-dependencies = [
- "jennydb-core",
- "jennydb-store",
-]
 
 [[package]]
 name = "jennydb-store"

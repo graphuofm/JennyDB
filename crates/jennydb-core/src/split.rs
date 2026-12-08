@@ -48,6 +48,13 @@ pub fn split_json(raw: &[u8], objects: &mut ObjectSet) -> Option<SplitJson> {
     if has_jref_key(&parsed) {
         return None;
     }
+    // SPEC-GAP: a reference object is one level deeper than the string it replaces. A
+    // long string that already sits at the deepest allowed level cannot be moved out
+    // without making the stored document unreadable, so such a document is stored as it
+    // is, like any other that does not qualify.
+    if long_string_depth(&parsed, 0) >= json::MAX_DEPTH {
+        return None;
+    }
     let mut refs = RefList::default();
     let replaced = move_out(parsed, objects, &mut refs);
     Some(SplitJson {
@@ -68,6 +75,34 @@ impl RefList {
         if self.seen.insert(r) {
             self.list.push(r);
         }
+    }
+}
+
+/// The number of containers around the most deeply nested long string value, or 0.
+fn long_string_depth(value: &Json, depth: usize) -> usize {
+    match value {
+        Json::String(s) if s.len() > SPLIT_THRESHOLD => depth,
+        Json::Array(items) => items
+            .iter()
+            .map(|v| long_string_depth(v, depth + 1))
+            .max()
+            .unwrap_or(0),
+        Json::Object(entries) => entries
+            .iter()
+            .map(|(_, v)| long_string_depth(v, depth + 1))
+            .max()
+            .unwrap_or(0),
+        _ => 0,
+    }
+}
+
+/// Whether any string value is long enough that the writer would have moved it out.
+fn has_long_string(value: &Json) -> bool {
+    match value {
+        Json::String(s) => s.len() > SPLIT_THRESHOLD,
+        Json::Array(items) => items.iter().any(has_long_string),
+        Json::Object(entries) => entries.iter().any(|(_, v)| has_long_string(v)),
+        _ => false,
     }
 }
 
@@ -116,6 +151,14 @@ fn parse_stored(owner: &ObjectId, content: &[u8]) -> Result<Json, Error> {
         return Err(Error::corrupt(
             owner,
             "split JSON content is not in JCS form",
+        ));
+    }
+    // The writer moves every long string out; one left inline is another spelling of
+    // the same content under a different id.
+    if has_long_string(&parsed) {
+        return Err(Error::corrupt(
+            owner,
+            "split JSON content has a long string left inline",
         ));
     }
     Ok(parsed)
@@ -402,6 +445,43 @@ mod tests {
         assert!(text(&split.content).starts_with(r#"{"$jref":""#));
         let restored = restore_json(&owner(), &split.content, &mut fetcher(&objects)).unwrap();
         assert_eq!(text(&restored), raw);
+    }
+
+    #[test]
+    fn a_long_string_at_the_deepest_level_is_not_split() {
+        // Moving it out would nest the reference one level deeper than a document may be.
+        let long = "a".repeat(1025);
+        let (open, close) = ("[".repeat(json::MAX_DEPTH), "]".repeat(json::MAX_DEPTH));
+        let deepest = format!("{open}\"{long}\"{close}");
+        let mut objects = ObjectSet::new();
+        assert_eq!(split_json(deepest.as_bytes(), &mut objects), None);
+        assert!(objects.is_empty());
+        let in_object = format!(
+            "{}[\"{long}\"]{}",
+            "{\"k\":".repeat(json::MAX_DEPTH - 1),
+            "}".repeat(json::MAX_DEPTH - 1)
+        );
+        assert_eq!(split_json(in_object.as_bytes(), &mut objects), None);
+
+        // One level up it is split, and what is stored reads back.
+        let ok = format!("{}\"{long}\"{}", &open[1..], &close[1..]);
+        let split = split_json(ok.as_bytes(), &mut objects).unwrap();
+        assert_eq!(split.refs.len(), 1);
+        let restored = restore_json(&owner(), &split.content, &mut fetcher(&objects)).unwrap();
+        assert_eq!(text(&restored), ok);
+        // A short string at the deepest level is no problem either.
+        let short = format!("{open}\"x\"{close}");
+        assert!(split_json(short.as_bytes(), &mut objects).is_some());
+    }
+
+    #[test]
+    fn stored_content_with_an_inline_long_string_is_rejected() {
+        let content = format!(r#"{{"s":"{}"}}"#, "y".repeat(5000));
+        let mut none = |_: ObjectType, i: &ObjectId| Err(Error::corrupt(i, "missing"));
+        let e = restore_json(&owner(), content.as_bytes(), &mut none).unwrap_err();
+        assert_eq!(e.code, ErrorCode::CorruptObject);
+        let e = json_refs(&owner(), content.as_bytes()).unwrap_err();
+        assert_eq!(e.code, ErrorCode::CorruptObject);
     }
 
     // ---- the three cases that must not be split (SPEC 4.4 rule 4) --------------------

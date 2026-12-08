@@ -101,6 +101,18 @@ impl Json {
         })
     }
 
+    /// Whether any string or key contains U+0000.
+    pub fn contains_nul(&self) -> bool {
+        match self {
+            Json::String(s) => s.contains('\0'),
+            Json::Array(items) => items.iter().any(Json::contains_nul),
+            Json::Object(entries) => entries
+                .iter()
+                .any(|(k, v)| k.contains('\0') || v.contains_nul()),
+            _ => false,
+        }
+    }
+
     /// Serializes with RFC 8785 (JCS).
     ///
     /// # Panics
@@ -154,7 +166,9 @@ impl Json {
 fn number_to_string(n: f64) -> String {
     assert!(n.is_finite(), "JSON numbers must be finite");
     if n == 0.0 {
-        // Covers negative zero, which serializes as "0".
+        // Covers negative zero, which serializes as "0" (RFC 8785, ECMAScript).
+        // SPEC-GAP: so -0 and -0.0 are accepted and read back as 0: the sign of zero is
+        // the one thing about a number that canonicalization drops.
         return "0".to_owned();
     }
     ryu_js::Buffer::new().format_finite(n).to_owned()

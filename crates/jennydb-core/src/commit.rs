@@ -21,6 +21,13 @@ use crate::text;
 pub const MAX_CHANGES: usize = 100_000;
 /// The author of the root commit.
 pub const ROOT_AUTHOR: &str = "jennydb";
+/// SPEC-GAP: bounds the spec does not give, so that every valid Commit fits the query
+/// tables. Parents are numbered in a smallint column; generation is a bigint; the
+/// timestamp must fit `timestamptz` (this bound is also the largest time a JavaScript
+/// `Date` can hold: 100,000,000 days after the epoch).
+pub const MAX_PARENTS: usize = 32767;
+pub const MAX_GENERATION: u64 = i64::MAX as u64;
+pub const MAX_CREATED_AT_MS: u64 = 8_640_000_000_000_000;
 
 /// A Commit: one version change.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -73,6 +80,24 @@ impl Commit {
                 "the same parent appears twice",
             ));
         }
+        if self.parents.len() > MAX_PARENTS {
+            return Err(Error::invalid_argument(
+                "parents",
+                format!("at most {MAX_PARENTS} parents"),
+            ));
+        }
+        if self.generation > MAX_GENERATION {
+            return Err(Error::invalid_argument(
+                "generation",
+                "does not fit a 64-bit signed integer",
+            ));
+        }
+        if self.created_at > MAX_CREATED_AT_MS {
+            return Err(Error::invalid_argument(
+                "created_at",
+                "is too far in the future",
+            ));
+        }
         // SPEC-GAP: the generation of a commit cannot be checked against its parents
         // here (no IO), but "zero exactly for the root" can.
         if self.parents.is_empty() != (self.generation == 0) {
@@ -92,12 +117,28 @@ impl Commit {
                 format!("a commit holds at most {MAX_CHANGES} adds plus retracts"),
             ));
         }
+        // SPEC-GAP: a commit that adds and withdraws the same Node says nothing; it is
+        // refused rather than given a meaning. Both lists are sorted here.
+        let (mut a, mut r) = (self.adds.iter().peekable(), self.retracts.iter().peekable());
+        while let (Some(x), Some(y)) = (a.peek(), r.peek()) {
+            match x.cmp(y) {
+                std::cmp::Ordering::Less => drop(a.next()),
+                std::cmp::Ordering::Greater => drop(r.next()),
+                std::cmp::Ordering::Equal => {
+                    return Err(Error::invalid_argument(
+                        "retracts",
+                        "the same node is both added and retracted in one commit",
+                    ));
+                }
+            }
+        }
 
         for (path, _) in &mut self.paths {
             *path = text::canonical_path(path)?;
         }
         self.paths
             .sort_unstable_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+        // SPEC-GAP: one commit changes a path at most once.
         if self.paths.windows(2).any(|w| w[0].0 == w[1].0) {
             return Err(Error::invalid_argument(
                 "paths",
@@ -456,6 +497,54 @@ mod tests {
                 "long key",
                 Commit {
                     idempotency_key: Some("k".repeat(129)),
+                    ..normal()
+                },
+                ErrorCode::InvalidArgument,
+            ),
+            (
+                "node added and retracted",
+                Commit {
+                    retracts: vec![id(2)],
+                    ..normal()
+                },
+                ErrorCode::InvalidArgument,
+            ),
+            (
+                "generation too large",
+                Commit {
+                    generation: MAX_GENERATION + 1,
+                    ..normal()
+                },
+                ErrorCode::InvalidArgument,
+            ),
+            (
+                "created_at too large",
+                Commit {
+                    created_at: MAX_CREATED_AT_MS + 1,
+                    ..normal()
+                },
+                ErrorCode::InvalidArgument,
+            ),
+            (
+                "NUL in author",
+                Commit {
+                    author: "a\0b".into(),
+                    ..normal()
+                },
+                ErrorCode::InvalidArgument,
+            ),
+            (
+                "NUL in message",
+                Commit {
+                    message: Some("m\0".into()),
+                    ..normal()
+                },
+                ErrorCode::InvalidArgument,
+            ),
+            (
+                "NUL in key",
+                Commit {
+                    idempotency_key: Some("\0".into()),
                     ..normal()
                 },
                 ErrorCode::InvalidArgument,

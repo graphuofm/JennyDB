@@ -79,6 +79,12 @@ pub fn canonical_attrs(attrs: &str) -> Result<Option<String>, Error> {
     let Json::Object(_) = parsed else {
         return Err(Error::invalid_attrs("attrs must be a JSON object"));
     };
+    // SPEC-GAP: U+0000 cannot be stored in Postgres jsonb, where attrs are projected.
+    if parsed.contains_nul() {
+        return Err(Error::invalid_attrs(
+            "attrs must not contain the character U+0000",
+        ));
+    }
     let normalized = parsed.into_nfc().map_err(Error::invalid_attrs)?;
     if normalized == Json::Object(Vec::new()) {
         return Ok(None);
@@ -102,11 +108,14 @@ impl Node {
                 payload.content_type = (ct != DEFAULT_CONTENT_TYPE).then_some(ct);
             }
             if payload.encoding == PayloadEncoding::JsonSplit
-                && payload.content_type.as_deref() != Some(JSON_CONTENT_TYPE)
+                && !payload
+                    .content_type
+                    .as_deref()
+                    .is_some_and(text::is_json_content_type)
             {
                 return Err(Error::invalid_argument(
                     "payload_encoding",
-                    "JSON splitting requires content_type application/json",
+                    "JSON splitting requires a content_type of application/json",
                 ));
             }
         }
@@ -422,6 +431,63 @@ mod tests {
             .encode()
             .is_ok()
         );
+    }
+
+    #[test]
+    fn nul_is_rejected_in_attrs() {
+        for attrs in [
+            "{\"a\":\"x\\u0000y\"}",
+            "{\"k\\u0000\":1}",
+            "{\"a\":[{\"b\":\"\\u0000\"}]}",
+        ] {
+            let node = Node {
+                attrs: Some(attrs.into()),
+                ..minimal()
+            };
+            assert_eq!(
+                node.encode().unwrap_err().code,
+                ErrorCode::InvalidAttrs,
+                "{attrs}"
+            );
+        }
+        // A body that carries such attrs is not a valid Node.
+        let body = cbor::encode_map(&[
+            (0, Value::Text("k".into())),
+            (4, Value::Text("{\"a\":\"\\u0000\"}".into())),
+        ]);
+        assert_eq!(
+            Node::decode(&body).unwrap_err().code,
+            ErrorCode::CorruptObject
+        );
+    }
+
+    #[test]
+    fn split_encoding_accepts_json_content_types_with_parameters() {
+        let with = |ct: &str| Node {
+            payload: Some(Payload {
+                content: ContentRef {
+                    tag: ContentTag::Chunk,
+                    id: id(1),
+                },
+                content_type: Some(ct.into()),
+                encoding: PayloadEncoding::JsonSplit,
+            }),
+            ..minimal()
+        };
+        for ct in [
+            "application/json",
+            "application/json; charset=utf-8",
+            "Application/JSON",
+        ] {
+            let node = with(ct);
+            let back = Node::decode(&node.encode().unwrap()).unwrap();
+            assert_eq!(
+                back.payload.unwrap().content_type.as_deref(),
+                Some(ct),
+                "kept as written"
+            );
+        }
+        assert!(with("application/ld+json").encode().is_err());
     }
 
     #[test]

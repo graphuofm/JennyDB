@@ -7,6 +7,7 @@
 //! `{"ok": true, "data": ...}` or `{"ok": false, "error": {"code", "message", "hint"}}`.
 //! The exit code follows SPEC 8.3.
 
+use std::io::Write;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
@@ -200,11 +201,13 @@ async fn main() -> ExitCode {
             Some(e),
         ),
     };
+    // writeln, not println: a closed pipe (`jennydb version | head -0`) must not panic.
+    let mut stdout = std::io::stdout().lock();
     if cli.json {
-        println!("{envelope}");
+        let _ = writeln!(stdout, "{envelope}");
     } else {
         if !text.is_empty() {
-            println!("{text}");
+            let _ = writeln!(stdout, "{text}");
         }
         if let Some(e) = &error {
             eprintln!("error[{}]: {}\n  hint: {}", e.code, e.message, e.hint);

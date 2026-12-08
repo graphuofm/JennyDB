@@ -6,7 +6,7 @@ use jennydb_core::{Commit, Error, ObjectType};
 
 use crate::conn::TlsMode;
 use crate::error::{from_pg, not_initialized};
-use crate::migrate::{SCHEMA_VERSION_MAX, SCHEMA_VERSION_MIN};
+use crate::migrate::{SCHEMA_VERSION_MAX, SCHEMA_VERSION_MIN, SchemaStatus};
 use crate::{Result, Store};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,7 +32,8 @@ impl CheckStatus {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Check {
     /// Stable identifier: `postgres_version`, `encryption`, `schema`, `root_commit`,
-    /// `main_branch`, `roles`, `row_level_security`, `audit_log`, `privileges`.
+    /// `main_branch`, `roles`, `row_level_security`, `audit_log`, `safeguards`,
+    /// `search_path`, `privileges`.
     pub name: &'static str,
     pub status: CheckStatus,
     pub message: String,
@@ -95,6 +96,15 @@ pub struct AuditVerification {
     /// Ids of entries whose hash does not match their content, or whose link to the
     /// previous entry of the same branch is broken. Empty when the log is intact.
     pub broken: Vec<i64>,
+    /// Refs (at most 20 listed) whose current commit is not the one their last audit
+    /// entry records: the log lost entries, or the ref was changed with auditing off.
+    pub unaudited_refs: Vec<String>,
+}
+
+impl AuditVerification {
+    pub fn intact(&self) -> bool {
+        self.broken.is_empty() && self.unaudited_refs.is_empty()
+    }
 }
 
 impl Store {
@@ -104,6 +114,12 @@ impl Store {
     /// detectable from the log alone.
     pub async fn verify_audit_log(&self) -> Result<AuditVerification> {
         let client = self.client().await?;
+        Self::verify_audit(&client).await
+    }
+
+    async fn verify_audit(
+        client: &impl deadpool_postgres::GenericClient,
+    ) -> Result<AuditVerification> {
         let row = client
             .query_one(
                 "SELECT count(*), coalesce(array_agg(id ORDER BY id) FILTER (WHERE NOT good), '{}') \
@@ -118,9 +134,26 @@ impl Store {
             )
             .await
             .map_err(|e| from_pg(&e))?;
+        // Every ref must be where its last audit entry says it is. This catches a missing
+        // tail (or a missing log) for refs that exist.
+        let unaudited_refs: Vec<String> = client
+            .query(
+                "SELECT r.name FROM jennydb.refs r \
+                 WHERE r.commit_id::bytea IS DISTINCT FROM ( \
+                   SELECT a.new_commit::bytea FROM jennydb.audit_log a \
+                   WHERE a.ref_name = r.name ORDER BY a.id DESC LIMIT 1) \
+                 ORDER BY r.name LIMIT 20",
+                &[],
+            )
+            .await
+            .map_err(|e| from_pg(&e))?
+            .iter()
+            .map(|r| r.get(0))
+            .collect();
         Ok(AuditVerification {
             entries: row.get(0),
             broken: row.get(1),
+            unaudited_refs,
         })
     }
 
@@ -191,7 +224,10 @@ impl Store {
         });
 
         // ---- Schema ---------------------------------------------------------------
-        let status = self.schema_status().await?;
+        // On this same connection: a held connection must not wait for a second one.
+        let status = SchemaStatus {
+            applied: crate::migrate::applied_versions(&client).await?,
+        };
         if !status.initialized() {
             checks.push(fail(
                 "schema",
@@ -308,6 +344,39 @@ impl Store {
             .await
             .map_err(pg)?
             .get(0);
+        let powerful: Option<String> = client
+            .query_one(
+                "SELECT string_agg(rolname::text, ', ' ORDER BY rolname) FROM pg_roles \
+                 WHERE rolname IN ('jennydb_reader', 'jennydb_agent', 'jennydb_merger', 'jennydb_admin') \
+                   AND (rolcanlogin OR rolsuper OR rolcreaterole OR rolcreatedb OR rolbypassrls OR rolreplication)",
+                &[],
+            )
+            .await
+            .map_err(pg)?
+            .get(0);
+        let policies: Vec<String> = client
+            .query(
+                "SELECT (c.relname || '.' || p.polname)::text FROM pg_policy p \
+                 JOIN pg_class c ON c.oid = p.polrelid JOIN pg_namespace n ON n.oid = c.relnamespace \
+                 WHERE n.nspname = 'jennydb' ORDER BY 1",
+                &[],
+            )
+            .await
+            .map_err(pg)?
+            .iter()
+            .map(|r| r.get(0))
+            .collect();
+        const POLICIES: [&str; 9] = [
+            "leases.leases_admin",
+            "leases.leases_insert",
+            "leases.leases_read",
+            "leases.leases_update",
+            "refs.refs_admin",
+            "refs.refs_insert",
+            "refs.refs_merger",
+            "refs.refs_read",
+            "refs.refs_update",
+        ];
         if !status.has_roles() {
             checks.push(warn(
                 "roles",
@@ -317,8 +386,23 @@ impl Store {
                  that is a member of jennydb_agent.",
             ));
         } else {
-            checks.push(if role_count == 4 {
-                ok("roles", "The roles jennydb_reader, jennydb_agent, jennydb_merger and jennydb_admin exist.")
+            checks.push(if let Some(names) = &powerful {
+                warn(
+                    "roles",
+                    format!(
+                        "These shared roles can log in or have server-wide powers: {names}. \
+                         Anyone who can use them can use this database."
+                    ),
+                    format!(
+                        "For each of them ({names}) run: ALTER ROLE <name> NOLOGIN NOSUPERUSER \
+                         NOCREATEROLE NOCREATEDB NOBYPASSRLS NOREPLICATION;"
+                    ),
+                )
+            } else if role_count == 4 {
+                ok(
+                    "roles",
+                    "The roles jennydb_reader, jennydb_agent, jennydb_merger and jennydb_admin exist as plain group roles.",
+                )
             } else {
                 warn(
                     "roles",
@@ -326,45 +410,154 @@ impl Store {
                     "Re-create the missing roles (see migrations/0002_roles.sql).",
                 )
             });
-            checks.push(if rls {
-                ok("row_level_security", "Row-level security is enabled on branches.")
+            let leases_rls: bool = client
+                .query_one(
+                    "SELECT relrowsecurity FROM pg_class WHERE oid = 'jennydb.leases'::regclass",
+                    &[],
+                )
+                .await
+                .map_err(pg)?
+                .get(0);
+            let rls = rls && leases_rls;
+            checks.push(if rls && policies != POLICIES {
+                warn(
+                    "row_level_security",
+                    format!(
+                        "The row-level security policies are not the ones JennyDB installs. Found: {}.",
+                        policies.join(", ")
+                    ),
+                    "Compare with migrations/0002_roles.sql and restore the policies; an extra \
+                     permissive policy can open every branch.",
+                )
+            } else if rls {
+                ok(
+                    "row_level_security",
+                    "Row-level security is enabled on branches and leases, with the expected policies.",
+                )
             } else {
                 warn(
                     "row_level_security",
-                    "Row-level security is disabled on jennydb.refs: agents can change each other's branches.",
-                    "Run: ALTER TABLE jennydb.refs ENABLE ROW LEVEL SECURITY;",
+                    "Row-level security is disabled on jennydb.refs or jennydb.leases: agents can change each other's branches or leases.",
+                    "Run: ALTER TABLE jennydb.refs ENABLE ROW LEVEL SECURITY; ALTER TABLE jennydb.leases ENABLE ROW LEVEL SECURITY;",
                 )
             });
         }
 
         // ---- Audit log ------------------------------------------------------------
         // SPEC-GAP: the whole log is re-hashed on every run; fine until logs get large.
-        let audit = self.verify_audit_log().await?;
-        checks.push(if audit.broken.is_empty() {
+        let audit = Self::verify_audit(&client).await?;
+        checks.push(if audit.intact() {
             ok(
                 "audit_log",
                 format!(
-                    "All {} audit entries match their hash chain.",
+                    "All {} audit entries match their hash chain, and every branch matches its last entry.",
                     audit.entries
                 ),
             )
         } else {
-            let first = audit.broken[0];
-            error.get_or_insert(crate::error::internal(format_args!(
-                "the audit log was modified ({} entries do not match, first id {first})",
-                audit.broken.len()
-            )));
-            fail(
-                "audit_log",
+            let what = if let Some(first) = audit.broken.first() {
                 format!(
                     "{} of {} audit entries do not match their hash chain (first id {first}): \
                      the log was edited or entries were removed.",
                     audit.broken.len(),
                     audit.entries
-                ),
-                "Treat this as a security incident: find out who can write jennydb.audit_log.",
+                )
+            } else {
+                format!(
+                    "These branches are not where their last audit entry says: {}. \
+                     Audit entries are missing, or a branch was changed with auditing off.",
+                    audit.unaudited_refs.join(", ")
+                )
+            };
+            error.get_or_insert(crate::error::internal(format_args!(
+                "the audit log does not match the branches: {what}"
+            )));
+            fail(
+                "audit_log",
+                what,
+                "Treat this as a security incident: find out who can write jennydb.audit_log \
+                 or disable triggers on jennydb.refs.",
             )
         });
+
+        // ---- Safeguards ---------------------------------------------------------------
+        // The triggers that keep history closed and branches audited must exist and be on.
+        const SAFEGUARDS: [&str; 12] = [
+            "refs_audit",
+            "refs_guard",
+            "commit_parents_new_commit",
+            "commit_adds_new_commit",
+            "commit_retracts_new_commit",
+            "commit_paths_new_commit",
+            "attestations_new_commit",
+            "node_parents_new_node",
+            "nodes_object_kind",
+            "commits_object_kind",
+            "leases_stamp",
+            "kv_stamp",
+        ];
+        let names: Vec<&str> = SAFEGUARDS.to_vec();
+        let active: Vec<String> = client
+            .query(
+                "SELECT t.tgname::text FROM pg_trigger t \
+                 JOIN pg_class c ON c.oid = t.tgrelid JOIN pg_namespace n ON n.oid = c.relnamespace \
+                 WHERE n.nspname = 'jennydb' AND NOT t.tgisinternal AND t.tgenabled IN ('O', 'A') \
+                   AND t.tgname = ANY($1::text[])",
+                &[&names],
+            )
+            .await
+            .map_err(pg)?
+            .iter()
+            .map(|r| r.get(0))
+            .collect();
+        let missing: Vec<&str> = SAFEGUARDS
+            .iter()
+            .copied()
+            .filter(|n| !active.iter().any(|a| a == n))
+            .collect();
+        checks.push(if missing.is_empty() {
+            ok("safeguards", "All triggers that protect history and audit branches are in place and enabled.")
+        } else {
+            error.get_or_insert(crate::error::internal(format_args!(
+                "safeguard triggers are missing or disabled: {}",
+                missing.join(", ")
+            )));
+            fail(
+                "safeguards",
+                format!(
+                    "These triggers are missing or disabled: {}. History and auditing are not protected.",
+                    missing.join(", ")
+                ),
+                "Re-enable them (ALTER TABLE jennydb.<table> ENABLE TRIGGER <name>), and find out \
+                 who disabled them: only the owner can.",
+            )
+        });
+
+        // ---- Search path ----------------------------------------------------------------
+        let writable: Option<String> = client
+            .query_one(
+                "SELECT string_agg(n.nspname::text, ', ' ORDER BY n.nspname) FROM pg_namespace n \
+                 WHERE n.nspname = ANY(current_schemas(false)) AND EXISTS ( \
+                   SELECT 1 FROM aclexplode(coalesce(n.nspacl, acldefault('n', n.nspowner))) a \
+                   WHERE a.grantee = 0 AND a.privilege_type = 'CREATE')",
+                &[],
+            )
+            .await
+            .map_err(pg)?
+            .get(0);
+        if let Some(schemas) = writable {
+            checks.push(warn(
+                "search_path",
+                format!(
+                    "Every database user may create objects in schema(s) on this connection's \
+                     search path: {schemas}. A planted function there can be called in place of a built-in one."
+                ),
+                format!(
+                    "Run: REVOKE CREATE ON SCHEMA {schemas} FROM PUBLIC;  \
+                     (Postgres 15 and later do this by default for new databases.)"
+                ),
+            ));
+        }
 
         // ---- What this connection may do --------------------------------------------
         let row = client

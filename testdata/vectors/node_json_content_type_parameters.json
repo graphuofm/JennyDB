@@ -1,0 +1,39 @@
+{
+  "name": "node_json_content_type_parameters",
+  "description": "A content type with parameters and mixed case still counts as application/json: the content is canonicalized (payload_encoding 1). The content type itself is stored as written.",
+  "format_version": 1,
+  "kind": "node",
+  "input": {
+    "kind": "tool_call",
+    "content": {
+      "utf8": "{ \"b\": 2.0, \"a\": [true, null] }"
+    },
+    "content_type": "Application/JSON; charset=utf-8"
+  },
+  "expected": {
+    "id": "377721205efb74d4be46f84d75d5b8749ae043d15b58818381393154881f5965",
+    "body_hex": "a40069746f6f6c5f63616c6c0182015820890b975ecb92ba687a1ef44388ea2475bbec6c8afe75a6611ef3346d10106f9702781f4170706c69636174696f6e2f4a534f4e3b20636861727365743d7574662d380301",
+    "refs": [
+      "890b975ecb92ba687a1ef44388ea2475bbec6c8afe75a6611ef3346d10106f97"
+    ],
+    "objects": [
+      {
+        "type": "chunk",
+        "id": "890b975ecb92ba687a1ef44388ea2475bbec6c8afe75a6611ef3346d10106f97",
+        "len": 23,
+        "body_hex": "7b2261223a5b747275652c6e756c6c5d2c2262223a327d"
+      },
+      {
+        "type": "node",
+        "id": "377721205efb74d4be46f84d75d5b8749ae043d15b58818381393154881f5965",
+        "len": 85,
+        "body_hex": "a40069746f6f6c5f63616c6c0182015820890b975ecb92ba687a1ef44388ea2475bbec6c8afe75a6611ef3346d10106f9702781f4170706c69636174696f6e2f4a534f4e3b20636861727365743d7574662d380301"
+      }
+    ],
+    "read_back": {
+      "len": 23,
+      "blake3": "f6c2fc6093b1048e4b74bdde879010838e3a481b4d517664a8001504c0779198",
+      "hex": "7b2261223a5b747275652c6e756c6c5d2c2262223a327d"
+    }
+  }
+}

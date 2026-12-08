@@ -142,6 +142,16 @@ fn cases() -> Vec<(&'static str, &'static str, &'static str, Value)> {
             }),
         ),
         (
+            "node_json_content_type_parameters",
+            "node",
+            "A content type with parameters and mixed case still counts as application/json: the content is canonicalized (payload_encoding 1). The content type itself is stored as written.",
+            json!({
+                "kind": "tool_call",
+                "content": { "utf8": "{ \"b\": 2.0, \"a\": [true, null] }" },
+                "content_type": "Application/JSON; charset=utf-8",
+            }),
+        ),
+        (
             "node_json_not_split",
             "node",
             "JSON content that must be stored as raw bytes: the integer 12345678901234567890 cannot survive JCS, so nothing is canonicalized or moved out even though a string is long.",

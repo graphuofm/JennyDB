@@ -68,7 +68,7 @@ pub fn decompress(
             let decoder = zstd::stream::read::Decoder::new(data).map_err(failed)?;
             let mut raw = Vec::with_capacity(raw_size.min(PREALLOC_LIMIT));
             decoder
-                .take(raw_size as u64 + 1)
+                .take((raw_size as u64).saturating_add(1))
                 .read_to_end(&mut raw)
                 .map_err(failed)?;
             raw

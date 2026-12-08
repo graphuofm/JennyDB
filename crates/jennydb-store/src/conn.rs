@@ -96,9 +96,9 @@ impl ConnSpec {
         let (rest, sslmode, sslrootcert) = if is_url {
             take_tls_from_url(conn)
         } else {
-            take_tls_from_keywords(conn)
+            take_tls_from_keywords(conn)?
         };
-        let tls = match sslmode {
+        let mut tls = match sslmode {
             Some(value) => TlsMode::parse(&value)?,
             None => TlsMode::Prefer,
         };
@@ -106,11 +106,34 @@ impl ConnSpec {
             None | Some("") | Some("system") => None,
             Some(path) => Some(PathBuf::from(path)),
         };
+        match (tls, &root_cert) {
+            // As in libpq: with a root certificate file, "require" also checks the chain.
+            (TlsMode::Require, Some(_)) => tls = TlsMode::VerifyCa,
+            // Checking the chain against every public CA without checking the name would
+            // accept a certificate issued to anyone. libpq refuses this combination too.
+            (TlsMode::VerifyCa, None) => {
+                return Err(Error::invalid_argument(
+                    "sslrootcert",
+                    "sslmode=verify-ca needs sslrootcert=<CA file>; to trust the system roots use sslmode=verify-full",
+                ));
+            }
+            _ => {}
+        }
         let mut config: tokio_postgres::Config =
-            rest.parse().map_err(|e: tokio_postgres::Error| {
-                // The parser's message names the bad option but never echoes its value.
-                connection_failed(format_args!("the connection string is not valid ({e})"))
+            rest.parse().map_err(|_: tokio_postgres::Error| {
+                // The cause is deliberately not shown: it can quote part of the string,
+                // and the string can hold a password.
+                connection_failed("the connection string is not valid")
             })?;
+        // sslmode was removed above, so the library must not have seen one. If it did,
+        // the two parsers disagree about the string, and guessing could silently turn
+        // encryption off.
+        if config.get_ssl_mode() != SslMode::Prefer {
+            return Err(Error::invalid_argument(
+                "sslmode",
+                "could not be read unambiguously; write it once, as a plain parameter",
+            ));
+        }
         config.ssl_mode(match tls {
             TlsMode::Disable => SslMode::Disable,
             TlsMode::Prefer => SslMode::Prefer,
@@ -131,14 +154,27 @@ impl ConnSpec {
 }
 
 /// Removes `sslmode` and `sslrootcert` from the query of a connection URL.
+///
+/// The URL is split exactly the way the Postgres client library splits it: credentials
+/// end at the first `@`, the query starts at the first `?` after that, and parameter
+/// names are percent-decoded. (A `?` in the password, or `ssl%6Dode=`, must not hide
+/// the parameter from this function while the library still sees it.)
 fn take_tls_from_url(url: &str) -> (String, Option<String>, Option<String>) {
-    let Some((base, query)) = url.split_once('?') else {
+    let after_scheme = url.find("://").map_or(0, |i| i + 3);
+    let after_credentials = url[after_scheme..]
+        .find('@')
+        .map_or(after_scheme, |i| after_scheme + i + 1);
+    let Some(query_at) = url[after_credentials..]
+        .find('?')
+        .map(|i| after_credentials + i)
+    else {
         return (url.to_owned(), None, None);
     };
+    let (base, query) = (&url[..query_at], &url[query_at + 1..]);
     let (mut mode, mut root, mut kept) = (None, None, Vec::new());
     for pair in query.split('&').filter(|p| !p.is_empty()) {
         let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
-        match key {
+        match percent_decode(key).as_str() {
             "sslmode" => mode = Some(percent_decode(value)),
             "sslrootcert" => root = Some(percent_decode(value)),
             _ => kept.push(pair),
@@ -153,7 +189,7 @@ fn take_tls_from_url(url: &str) -> (String, Option<String>, Option<String>) {
 }
 
 /// Removes `sslmode` and `sslrootcert` from a `key=value key='quoted value'` string.
-fn take_tls_from_keywords(conn: &str) -> (String, Option<String>, Option<String>) {
+fn take_tls_from_keywords(conn: &str) -> Result<(String, Option<String>, Option<String>)> {
     let (mut mode, mut root, mut kept) = (None, None, String::new());
     let mut chars = conn.char_indices().peekable();
     while let Some(&(start, c)) = chars.peek() {
@@ -172,6 +208,11 @@ fn take_tls_from_keywords(conn: &str) -> (String, Option<String>, Option<String>
             chars.next();
         }
         let key = &conn[start..key_end];
+        if key.is_empty() {
+            // A stray '=': the library would stop reading here and ignore the rest,
+            // including any sslmode that follows.
+            return Err(connection_failed("the connection string is not valid"));
+        }
         while chars
             .peek()
             .is_some_and(|(_, c)| c.is_whitespace() || *c == '=')
@@ -216,7 +257,7 @@ fn take_tls_from_keywords(conn: &str) -> (String, Option<String>, Option<String>
             }
         }
     }
-    (kept, mode, root)
+    Ok((kept, mode, root))
 }
 
 fn percent_decode(s: &str) -> String {
@@ -329,8 +370,20 @@ fn load_roots(root_cert: Option<&PathBuf>) -> Result<RootCertStore> {
         }
         None => {
             let native = rustls_native_certs::load_native_certs();
+            // An operator who points SSL_CERT_FILE or SSL_CERT_DIR at a private CA must
+            // get that CA or an error, never a silent fall-back to the public roots.
+            let configured = ["SSL_CERT_FILE", "SSL_CERT_DIR"]
+                .iter()
+                .any(|v| std::env::var_os(v).is_some());
+            if configured && (!native.errors.is_empty() || native.certs.is_empty()) {
+                return Err(Error::invalid_argument(
+                    "sslrootcert",
+                    "the trust store named by SSL_CERT_FILE or SSL_CERT_DIR could not be loaded",
+                ));
+            }
             roots.add_parsable_certificates(native.certs);
             if roots.is_empty() {
+                // A minimal container with no CA bundle at all.
                 roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
             }
         }
@@ -402,13 +455,23 @@ impl Store {
 
     pub(crate) async fn connect_spec(spec: ConnSpec) -> Result<Store> {
         let connector = MakeRustlsConnect::new(tls_config(spec.tls, spec.root_cert.as_ref())?);
-        let local = spec.config.get_hosts().iter().all(|host| match host {
-            tokio_postgres::config::Host::Tcp(name) => {
-                matches!(name.as_str(), "localhost" | "127.0.0.1" | "::1")
-            }
-            #[allow(unreachable_patterns)] // Unix sockets exist only on Unix targets
-            _ => true,
-        });
+        // "Local" only when every address the client can end up at is this machine.
+        // hostaddr overrides host for where the connection actually goes.
+        let hosts = spec.config.get_hosts();
+        let addrs = spec.config.get_hostaddrs();
+        let hosts_local = !hosts.is_empty()
+            && hosts.iter().all(|host| match host {
+                tokio_postgres::config::Host::Tcp(name) => {
+                    matches!(name.as_str(), "localhost" | "127.0.0.1" | "::1")
+                }
+                #[allow(unreachable_patterns)] // Unix sockets exist only on Unix targets
+                _ => true,
+            });
+        let local = if addrs.is_empty() {
+            hosts_local
+        } else {
+            addrs.iter().all(|a| a.is_loopback())
+        };
         let manager = Manager::from_config(
             spec.config,
             connector,
@@ -499,7 +562,13 @@ mod tests {
             ("verify-ca", TlsMode::VerifyCa),
             ("verify-full", TlsMode::VerifyFull),
         ] {
-            let spec = ConnSpec::parse(&format!("postgres://u@h/db?sslmode={value}")).unwrap();
+            let root = if value == "verify-ca" {
+                "&sslrootcert=/etc/ca.pem"
+            } else {
+                ""
+            };
+            let spec =
+                ConnSpec::parse(&format!("postgres://u@h/db?sslmode={value}{root}")).unwrap();
             assert_eq!(spec.tls, mode);
             if value != "allow" {
                 assert_eq!(mode.as_str(), value);
@@ -507,6 +576,87 @@ mod tests {
         }
         let e = ConnSpec::parse("postgres://u@h/db?sslmode=verify_full").unwrap_err();
         assert_eq!(e.code, ErrorCode::InvalidArgument);
+    }
+
+    #[test]
+    fn sslmode_cannot_be_hidden_from_the_pre_parser() {
+        // Each of these was once read as "prefer" while the library, and libpq, read
+        // "require": the password would have gone out in clear text.
+        let require = [
+            "postgresql://app:Pa?ss@db.example.com/prod?sslmode=require",
+            "postgresql://app:Pass@db.example.com/prod?ssl%6Dode=require",
+            "postgresql://app:Pa?s&x=1@db.example.com/prod?sslmode=require",
+            "postgresql://db.example.com/prod?sslmode=require",
+            "postgresql://app:p%40ss@db.example.com/prod?application_name=a&sslmode=require",
+        ];
+        for conn in require {
+            let spec = ConnSpec::parse(conn).unwrap_or_else(|e| panic!("{conn}: {e}"));
+            assert_eq!(spec.tls, TlsMode::Require, "{conn}");
+            assert_eq!(spec.config.get_ssl_mode(), SslMode::Require, "{conn}");
+        }
+        let spec =
+            ConnSpec::parse("postgresql://app:Pa?ss@db.example.com/prod?sslmode=require").unwrap();
+        assert_eq!(
+            spec.config.get_password(),
+            Some(&b"Pa?ss"[..]),
+            "the password is not damaged"
+        );
+
+        // A stray '=' makes the library ignore the rest of a keyword string: refused.
+        for conn in [
+            "host=h user=u = sslmode=verify-full",
+            "host=h =x sslmode=require",
+        ] {
+            assert!(ConnSpec::parse(conn).is_err(), "{conn}");
+        }
+        // Last one wins, as in libpq.
+        let spec =
+            ConnSpec::parse("postgresql://h/db?sslmode=disable&sslmode=verify-full").unwrap();
+        assert_eq!(spec.tls, TlsMode::VerifyFull);
+    }
+
+    #[test]
+    fn root_certificate_rules_follow_libpq() {
+        // require + a root file checks the chain, like verify-ca.
+        let spec =
+            ConnSpec::parse("postgresql://h/db?sslmode=require&sslrootcert=/etc/ca.pem").unwrap();
+        assert_eq!(spec.tls, TlsMode::VerifyCa);
+        // verify-ca needs a file; the system store is only for verify-full.
+        for conn in [
+            "postgresql://h/db?sslmode=verify-ca",
+            "postgresql://h/db?sslmode=verify-ca&sslrootcert=system",
+        ] {
+            let e = ConnSpec::parse(conn).unwrap_err();
+            assert_eq!(e.code, ErrorCode::InvalidArgument, "{conn}");
+        }
+        assert!(ConnSpec::parse("postgresql://h/db?sslmode=verify-full").is_ok());
+    }
+
+    #[test]
+    fn local_means_every_address_is_this_machine() {
+        let local = |conn: &str| {
+            let spec = ConnSpec::parse(conn).unwrap();
+            let (hosts, addrs) = (spec.config.get_hosts(), spec.config.get_hostaddrs());
+            let hosts_local = !hosts.is_empty()
+                && hosts.iter().all(|h| match h {
+                    Host::Tcp(name) => matches!(name.as_str(), "localhost" | "127.0.0.1" | "::1"),
+                    #[allow(unreachable_patterns)]
+                    _ => true,
+                });
+            if addrs.is_empty() {
+                hosts_local
+            } else {
+                addrs.iter().all(|a| a.is_loopback())
+            }
+        };
+        assert!(local("postgresql://u@localhost/db"));
+        assert!(local("host=/var/run/postgresql user=u dbname=d"));
+        assert!(!local("postgresql://u@db.example.com/db"));
+        assert!(!local("hostaddr=203.0.113.5 user=u dbname=d"));
+        assert!(!local(
+            "host=localhost hostaddr=203.0.113.5 user=u dbname=d"
+        ));
+        assert!(local("host=localhost hostaddr=127.0.0.1 user=u dbname=d"));
     }
 
     #[test]

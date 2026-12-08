@@ -4,9 +4,11 @@
 //! twice. The key-value store holds small JSON values with a version number for
 //! conditional writes.
 //!
-//! Both are cooperative: the holder of a lease and the writer of a value are names the
-//! client states, as in the spec. They coordinate honest agents; they are not an access
-//! control mechanism.
+//! The holder of a lease and the writer of a value are names the client states. The
+//! database additionally stamps the role that wrote each row (`db_user`), and with roles
+//! installed a lease can only be extended, taken over or released by the role that holds
+//! it (or by anyone once it has expired). The key-value store stays shared: any agent may
+//! write any key, with the version check as the only guard.
 
 use jennydb_core::text::nfc;
 use jennydb_core::{Error, ErrorCode};
@@ -44,6 +46,14 @@ fn check_key(field: &str, key: &str) -> Result<String> {
 }
 
 fn check_name(field: &str, name: &str) -> Result<String> {
+    // Names are shown to other agents (for example in LEASE_HELD), so no control
+    // characters: they could carry terminal escapes or fake instructions on a new line.
+    if name.chars().any(char::is_control) {
+        return Err(Error::invalid_argument(
+            field,
+            "must not contain control characters",
+        ));
+    }
     jennydb_core::text::canonical_text(field, name, 1, MAX_HOLDER_CHARS)
 }
 
@@ -91,20 +101,37 @@ impl Store {
             ));
         }
         let client = self.client().await?;
-        // One statement: atomic, so of many concurrent claims exactly one gets a row.
-        let sql = format!(
-            "INSERT INTO jennydb.leases (key, holder, expires_at) \
-             VALUES ($1, $2, now() + make_interval(secs => $3)) \
-             ON CONFLICT (key) DO UPDATE \
-               SET holder = EXCLUDED.holder, acquired_at = now(), expires_at = EXCLUDED.expires_at \
-               WHERE jennydb.leases.expires_at < now() OR jennydb.leases.holder = EXCLUDED.holder \
+        let ttl = f64::from(ttl_seconds);
+        // Two statements instead of the spec's single INSERT .. ON CONFLICT DO UPDATE:
+        // with row-level security on leases, DO UPDATE raises an error for a row the
+        // caller may not update, where "held by someone else" is the right answer.
+        // Each statement is atomic, and the unique key decides races: of many concurrent
+        // claims exactly one gets a row.
+        let extend_or_take_over = format!(
+            "UPDATE jennydb.leases \
+             SET holder = $2, acquired_at = clock_timestamp(), \
+                 expires_at = clock_timestamp() + make_interval(secs => $3) \
+             WHERE key = $1 AND (expires_at < clock_timestamp() OR holder = $2) \
              RETURNING {LEASE_COLUMNS}"
         );
-        let row = client
-            .query_opt(&sql, &[&key, &holder, &f64::from(ttl_seconds)])
-            .await
-            .map_err(|e| from_pg(&e))?;
-        Ok(row.as_ref().map(lease_from))
+        let insert = format!(
+            "INSERT INTO jennydb.leases (key, holder, expires_at) \
+             VALUES ($1, $2, clock_timestamp() + make_interval(secs => $3)) \
+             ON CONFLICT (key) DO NOTHING \
+             RETURNING {LEASE_COLUMNS}"
+        );
+        let pg = |e: tokio_postgres::Error| from_pg(&e);
+        // update, insert, update: the last one covers a lease that expired in between.
+        for sql in [&extend_or_take_over, &insert, &extend_or_take_over] {
+            if let Some(row) = client
+                .query_opt(sql, &[&key, &holder, &ttl])
+                .await
+                .map_err(pg)?
+            {
+                return Ok(Some(lease_from(&row)));
+            }
+        }
+        Ok(None)
     }
 
     /// Like [`Store::claim`], but being held by someone else is the error `LEASE_HELD`,
@@ -130,7 +157,7 @@ impl Store {
         let key = check_key("key", key)?;
         let client = self.client().await?;
         let sql = format!(
-            "SELECT {LEASE_COLUMNS} FROM jennydb.leases WHERE key = $1 AND expires_at >= now()"
+            "SELECT {LEASE_COLUMNS} FROM jennydb.leases WHERE key = $1 AND expires_at >= clock_timestamp()"
         );
         let row = client
             .query_opt(&sql, &[&key])
@@ -145,14 +172,14 @@ impl Store {
         let key = check_key("key", key)?;
         let holder = check_name("holder", holder)?;
         let client = self.client().await?;
-        let n = client
-            .execute(
-                "DELETE FROM jennydb.leases WHERE key = $1 AND holder = $2",
-                &[&key, &holder],
-            )
+        // Through a function, not DELETE: agents have no table-level DELETE (it would
+        // also let them lock the table). The function removes the lease only for the
+        // database role that holds it, or once it has expired.
+        let row = client
+            .query_one("SELECT jennydb.release_lease($1, $2)", &[&key, &holder])
             .await
             .map_err(|e| from_pg(&e))?;
-        Ok(n == 1)
+        Ok(row.get(0))
     }
 
     /// Reads a value: `(JSON text, version)`, or `None` when the key does not exist.
@@ -195,8 +222,16 @@ impl Store {
             ));
         }
         // Checked here so that malformed JSON is the caller's error, not a database one.
-        if jennydb_core::json::parse(value.as_bytes()).is_err() {
-            return Err(Error::invalid_argument("value", "must be valid JSON"));
+        match jennydb_core::json::parse(value.as_bytes()) {
+            Err(_) => return Err(Error::invalid_argument("value", "must be valid JSON")),
+            // Postgres jsonb cannot store U+0000.
+            Ok(parsed) if parsed.contains_nul() => {
+                return Err(Error::invalid_argument(
+                    "value",
+                    "must not contain the character U+0000",
+                ));
+            }
+            Ok(_) => {}
         }
         let client = self.client().await?;
         let written = if expected_version == 0 {

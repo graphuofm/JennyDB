@@ -15,6 +15,20 @@ use tokio_postgres::config::Host;
 use crate::Store;
 use crate::conn::ConnSpec;
 
+impl Store {
+    /// Runs several statements with the simple query protocol (so `BEGIN; ...; COMMIT;`
+    /// works as one unit). For tests that act as a particular database role.
+    pub async fn batch_for_tests(&self, sql: &str) -> Result<(), tokio_postgres::Error> {
+        let client = self.client().await.expect("connection");
+        let result = client.batch_execute(sql).await;
+        if result.is_err() {
+            // Leave no open transaction behind on the pooled connection.
+            let _ = client.batch_execute("ROLLBACK").await;
+        }
+        result
+    }
+}
+
 /// A database that exists for one test.
 pub struct TestDb {
     admin: Store,
@@ -180,6 +194,15 @@ impl TestDb {
             .unwrap_or_else(|e| panic!("query failed: {e}\n{sql}"))
     }
 
+    /// Runs several statements as the admin that are expected to fail; returns the error.
+    pub async fn execute_as_admin_batch_expect_err(&self, sql: &str) -> tokio_postgres::Error {
+        let store = self.store().await;
+        store
+            .batch_for_tests(sql)
+            .await
+            .expect_err("statements should fail")
+    }
+
     /// Runs a statement as the admin that is expected to fail, and returns the error.
     pub async fn execute_as_admin_expect_err(&self, sql: &str) -> tokio_postgres::Error {
         let store = self.store().await;
@@ -188,6 +211,27 @@ impl TestDb {
             .execute(sql, &[])
             .await
             .expect_err("statement should fail")
+    }
+
+    /// A dedicated connection to the test database, as `role` or as the admin, for tests
+    /// that keep a transaction open across several statements.
+    pub async fn connection(&self, role: Option<&str>) -> deadpool_postgres::Object {
+        let store = match role {
+            Some(role) => self.store_as(role).await,
+            None => self.store().await,
+        };
+        store.client().await.expect("connection")
+    }
+
+    /// Runs a query as `role` that returns one boolean.
+    pub async fn query_as(&self, role: &str, sql: &str) -> bool {
+        let store = self.store_as(role).await;
+        let client = store.client().await.expect("role connection");
+        client
+            .query_one(sql, &[])
+            .await
+            .unwrap_or_else(|e| panic!("query failed: {e}\n{sql}"))
+            .get(0)
     }
 
     /// Runs one statement as `role` and returns the number of rows affected.

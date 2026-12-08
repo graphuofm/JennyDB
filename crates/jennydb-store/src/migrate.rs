@@ -102,7 +102,19 @@ impl SchemaStatus {
     }
 }
 
-async fn applied_versions(client: &impl deadpool_postgres::GenericClient) -> Result<Vec<i32>> {
+fn foreign_schema(owner: &str) -> Error {
+    Error::new(
+        ErrorCode::PermissionDenied,
+        format!(
+            "A schema named jennydb already exists and belongs to '{owner}', not to the current user."
+        ),
+        "Run `jennydb init` as that owner, or have an admin drop the schema first.",
+    )
+}
+
+pub(crate) async fn applied_versions(
+    client: &impl deadpool_postgres::GenericClient,
+) -> Result<Vec<i32>> {
     let exists: bool = client
         .query_one(
             "SELECT to_regclass('jennydb.schema_migrations') IS NOT NULL",
@@ -147,32 +159,52 @@ impl Store {
         let tx = client.transaction().await.map_err(|e| from_pg(&e))?;
         let pg = |e: tokio_postgres::Error| from_pg(&e);
 
+        // Resolve every unqualified name in pg_catalog only, for the whole transaction:
+        // init runs with the installer's rights, and a function planted in a schema on
+        // the search path (for example public.to_timestamp(integer)) would otherwise be
+        // called in its place. Any database user can hold the advisory lock below, so
+        // waiting for it is bounded.
+        tx.batch_execute("SET LOCAL search_path = pg_catalog; SET LOCAL lock_timeout = '30s'")
+            .await
+            .map_err(pg)?;
         // One init at a time per database.
         tx.execute(
-            "SELECT pg_advisory_xact_lock(hashtext('jennydb:init'))",
+            "SELECT pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtext('jennydb:init'::text)::bigint)",
             &[],
         )
         .await
-        .map_err(pg)?;
+        .map_err(|e| {
+            if e.code().is_some_and(|c| c.code() == "55P03") {
+                return Error::new(
+                    ErrorCode::ConnectionFailed,
+                    "Another session holds the lock that serializes `jennydb init`.",
+                    "Check JENNYDB_URL and that the database is reachable. Another init may be running, \
+                     or a session is holding the advisory lock 'jennydb:init'; retry when it is gone.",
+                );
+            }
+            from_pg(&e)
+        })?;
 
-        // Only the owner of the schema installs or upgrades it. This also refuses a
-        // schema that someone else created first: it could carry objects we would
-        // then trust.
-        let foreign_owner: Option<String> = tx
+        // Only the owner of the schema installs or upgrades it, and the comparison is
+        // exact: a superuser passes every membership test, so "is a member of the owner"
+        // would let a superuser install into, or "upgrade", a schema that someone else
+        // prepared. (An admin who is not the owner uses SET ROLE to become it.)
+        // Everything inside the schema must belong to that same owner too.
+        let foreign: Option<String> = tx
             .query_opt(
-                "SELECT pg_get_userbyid(nspowner)::text FROM pg_namespace \
-                 WHERE nspname = 'jennydb' AND NOT pg_has_role(nspowner, 'USAGE')",
+                "SELECT pg_get_userbyid(n.nspowner)::text FROM pg_namespace n \
+                 WHERE n.nspname = 'jennydb' AND ( \
+                      n.nspowner <> current_user::regrole \
+                   OR EXISTS (SELECT 1 FROM pg_class c WHERE c.relnamespace = n.oid AND c.relowner <> n.nspowner) \
+                   OR EXISTS (SELECT 1 FROM pg_proc p WHERE p.pronamespace = n.oid AND p.proowner <> n.nspowner) \
+                   OR EXISTS (SELECT 1 FROM pg_type t WHERE t.typnamespace = n.oid AND t.typowner <> n.nspowner))",
                 &[],
             )
             .await
             .map_err(pg)?
             .map(|row| row.get(0));
-        if let Some(owner) = foreign_owner {
-            return Err(Error::new(
-                ErrorCode::PermissionDenied,
-                format!("The schema jennydb is owned by '{owner}', not by the current user."),
-                "Run `jennydb init` as that owner, or have an admin drop the schema first.",
-            ));
+        if let Some(owner) = foreign {
+            return Err(foreign_schema(&owner));
         }
 
         let before = applied_versions(&tx).await?;
@@ -184,6 +216,30 @@ impl Store {
                 SCHEMA_VERSION_MIN,
                 SCHEMA_VERSION_MAX,
             ));
+        }
+
+        if before.is_empty() {
+            // A first install. A superuser passes the membership test above for any
+            // owner, so here the schema must either not exist, or be an empty schema
+            // owned by exactly this user. Anything else was prepared by someone else.
+            let existing = tx
+                .query_opt(
+                    "SELECT pg_get_userbyid(n.nspowner)::text, n.nspowner = current_user::regrole, \
+                            EXISTS (SELECT 1 FROM pg_class c WHERE c.relnamespace = n.oid) \
+                         OR EXISTS (SELECT 1 FROM pg_proc p WHERE p.pronamespace = n.oid) \
+                         OR EXISTS (SELECT 1 FROM pg_type t WHERE t.typnamespace = n.oid) \
+                     FROM pg_namespace n WHERE n.nspname = 'jennydb'",
+                    &[],
+                )
+                .await
+                .map_err(pg)?;
+            if let Some(row) = existing {
+                let (owner, mine, occupied): (String, bool, bool) =
+                    (row.get(0), row.get(1), row.get(2));
+                if !mine || occupied {
+                    return Err(foreign_schema(&owner));
+                }
+            }
         }
 
         let mut applied = Vec::new();
@@ -207,6 +263,22 @@ impl Store {
             applied.push(migration.version);
         }
 
+        if before.is_empty() {
+            // The schema must now be ours. If another session created it between the
+            // check and the migration, everything above went into their schema: undo.
+            let ours: bool = tx
+                .query_one(
+                    "SELECT nspowner = current_user::regrole FROM pg_namespace WHERE nspname = 'jennydb'",
+                    &[],
+                )
+                .await
+                .map_err(pg)?
+                .get(0);
+            if !ours {
+                return Err(foreign_schema("another role"));
+            }
+        }
+
         // The root commit has fixed content, so its id is the same everywhere.
         let root = Commit::root();
         let body = root.encode()?;
@@ -227,7 +299,7 @@ impl Store {
         .map_err(pg)?;
         tx.execute(
             "INSERT INTO jennydb.commits (id, author, generation, created_at) \
-             VALUES ($1::bytea, $2, 0, to_timestamp(0)) ON CONFLICT (id) DO NOTHING",
+             VALUES ($1::bytea, $2, 0, 'epoch'::timestamptz) ON CONFLICT (id) DO NOTHING",
             &[&id.as_bytes().as_slice(), &root.author],
         )
         .await
