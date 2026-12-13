@@ -56,9 +56,10 @@ fn check<'a>(data: &'a Value, name: &str) -> &'a Value {
 fn version_needs_no_database() {
     let out = jennydb(None, &["version"]);
     assert_eq!(out.status.code(), Some(0));
+    let version = env!("CARGO_PKG_VERSION");
     assert_eq!(
         stdout(&out),
-        "jennydb 0.1.0\nformat_version 1\nschema_versions 1-3\n"
+        format!("jennydb {version}\nformat_version 1\nschema_versions 1-3\n")
     );
 
     let out = jennydb(None, &["version", "--json"]);
@@ -67,7 +68,7 @@ fn version_needs_no_database() {
         envelope(&out),
         serde_json::json!({
             "ok": true,
-            "data": { "version": "0.1.0", "format_version": 1, "schema_versions": { "min": 1, "max": 3 } }
+            "data": { "version": version, "format_version": 1, "schema_versions": { "min": 1, "max": 3 } }
         })
     );
 }

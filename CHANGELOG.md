@@ -4,11 +4,17 @@ Every release of JennyDB, newest first. Three version numbers are kept apart: th
 software version (below), the object `format_version`, and the schema migrations.
 `jennydb version` prints all three.
 
-## Unreleased
+## 0.1.1 (2026-12-12)
 
-- Dependencies: `serde` 1.0.230, because 1.0.229 was withdrawn by its authors.
+- **`uvx jennydb mcp`**: the Python package now installs the `jennydb` command, the
+  same program as the standalone binary, so an MCP client can start the server with
+  one line and nothing installed first. `pip install jennydb` gives the SDK and the
+  command; `python -m jennydb` works too.
+- JennyDB is listed in the MCP Registry as `io.github.graphuofm/jennydb`
+  (`server.json`).
 - The Python package has a project page on PyPI.
-- `jennydb-core` 0.1.0 is on crates.io.
+- `jennydb-core` is on crates.io.
+- Dependencies: `serde` 1.0.230, because 1.0.229 was withdrawn by its authors.
 
 ## 0.1.0 (2026-12-12)
 

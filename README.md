@@ -12,8 +12,8 @@ Give it to an agent, over MCP:
 {
   "mcpServers": {
     "jennydb": {
-      "command": "jennydb",
-      "args": ["mcp"],
+      "command": "uvx",
+      "args": ["jennydb", "mcp"],
       "env": { "JENNYDB_URL": "postgresql://agent_a17@db.internal/research", "JENNYDB_AGENT": "a17" }
     }
   }
@@ -87,7 +87,8 @@ curl -fsSL https://raw.githubusercontent.com/graphuofm/JennyDB/main/install.sh |
 
 It downloads the latest release, checks its SHA-256 and puts `jennydb` into
 `~/.local/bin` (`JENNYDB_INSTALL_DIR` changes the folder, `JENNYDB_VERSION=v0.1.0`
-picks a release). To build it yourself you need Rust 1.88 or newer:
+picks a release). `pip install jennydb` installs the same command together with the
+Python SDK. To build it yourself you need Rust 1.88 or newer:
 `cargo build --release -p jennydb-cli`.
 
 Then point it at a Postgres 15+ database:
@@ -124,8 +125,23 @@ server uses:
 
 ### For agents: the MCP server
 
-The same binary is an MCP server, over standard input and output (`jennydb mcp`,
-configured as at the top of this page). No Node.js, no Python. The agent gets twelve
+`jennydb mcp` is an MCP server over standard input and output. There are two ways to
+start it, with the same program behind both:
+
+- `uvx jennydb mcp` (as at the top of this page): [uv](https://docs.astral.sh/uv/)
+  fetches the Python package and runs it. Nothing to install first.
+- `jennydb mcp`, with the standalone binary of [Install](#install): no Python, no
+  Node.js. Use `"command": "jennydb", "args": ["mcp"]` in the configuration.
+
+In Claude Code, for example:
+
+```sh
+claude mcp add --transport stdio jennydb \
+  --env JENNYDB_URL='postgresql://agent_a17@db.internal/research' --env JENNYDB_AGENT=a17 \
+  -- uvx jennydb mcp
+```
+
+The database must have been set up once with `jennydb init`. The agent gets twelve
 tools and a ten-line description of the workflow:
 
 | Tool | What it does |
@@ -165,6 +181,8 @@ macOS; Python 3.9 or newer):
 ```sh
 pip install jennydb
 ```
+
+This also installs the `jennydb` command (`python -m jennydb` works too).
 
 Or build it from this repository: `cd python && pip install maturin && maturin develop --release`.
 

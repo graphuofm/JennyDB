@@ -3,7 +3,7 @@ source: crates/jennydb-cli/tests/commands.rs
 expression: "ok(u, &[\"version\"])"
 ---
 {
-  "version": "0.1.0",
+  "version": "[version]",
   "format_version": 1,
   "schema_versions": {
     "min": 1,

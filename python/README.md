@@ -26,8 +26,35 @@ print(db.stats().dedup_ratio)
 ```
 
 Postgres 15 to 18 is the only dependency: no extensions, no superuser, no extra
-services. The database is set up once with the `jennydb` command line (`jennydb init`),
-which is also an MCP server for agents.
+services.
+
+## The command line and the MCP server
+
+The package also installs the `jennydb` command. Set a database up once:
+
+```sh
+export JENNYDB_URL='postgresql://user:password@host:5432/dbname?sslmode=verify-full'
+jennydb init
+jennydb doctor
+```
+
+`jennydb mcp` is an MCP server over standard input and output, with twelve tools for
+agents (branch, put, query, read, claim, merge, why, ...). With
+[uv](https://docs.astral.sh/uv/) nothing has to be installed first:
+
+```json
+{
+  "mcpServers": {
+    "jennydb": {
+      "command": "uvx",
+      "args": ["jennydb", "mcp"],
+      "env": { "JENNYDB_URL": "postgresql://agent_a17@db.internal/research", "JENNYDB_AGENT": "a17" }
+    }
+  }
+}
+```
+
+<!-- mcp-name: io.github.graphuofm/jennydb -->
 
 Installation of the command line, the full documentation and the source are at
 <https://github.com/graphuofm/JennyDB>.

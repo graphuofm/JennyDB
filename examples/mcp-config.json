@@ -1,8 +1,8 @@
 {
   "mcpServers": {
     "jennydb": {
-      "command": "jennydb",
-      "args": ["mcp"],
+      "command": "uvx",
+      "args": ["jennydb", "mcp"],
       "env": {
         "JENNYDB_URL": "postgresql://agent_a17@db.internal/research?sslmode=verify-full",
         "JENNYDB_AGENT": "a17",

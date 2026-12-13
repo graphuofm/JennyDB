@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "jennydb"
-version = "0.1.0"
+version = "0.1.1"
 description = "Versioned, deduplicated agent work in your existing Postgres."
 readme = "README.md"   # the project page on PyPI
 requires-python = ">=3.9"
@@ -20,6 +20,10 @@ classifiers = [
     "Programming Language :: Rust",
     "Topic :: Database",
 ]
+
+# The command line and MCP server, from the same Rust code as the standalone binary.
+[project.scripts]
+jennydb = "jennydb._cli:main"
 
 [project.urls]
 Repository = "https://github.com/graphuofm/JennyDB"

@@ -745,6 +745,14 @@ fn _init(py: Python<'_>, url: String, no_roles: bool) -> PyResult<()> {
     done.map_err(|e| raise(py, &e))
 }
 
+/// The `jennydb` command line, for the `jennydb` command of the Python package
+/// (`jennydb/_cli.py`). `args` are the arguments of the process, program name first.
+/// Returns the exit code; `--help` and usage errors end the process, as in the binary.
+#[pyfunction]
+fn _cli(py: Python<'_>, args: Vec<std::ffi::OsString>) -> u8 {
+    py.detach(move || jennydb_cli::run_cli(args))
+}
+
 #[pymodule]
 fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("FORMAT_VERSION", jennydb_core::FORMAT_VERSION)?;
@@ -752,5 +760,6 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Database>()?;
     m.add_class::<Buffer>()?;
     m.add_function(wrap_pyfunction!(_init, m)?)?;
+    m.add_function(wrap_pyfunction!(_cli, m)?)?;
     Ok(())
 }

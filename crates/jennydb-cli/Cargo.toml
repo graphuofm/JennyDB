@@ -12,6 +12,11 @@ publish.workspace = true
 [lints]
 workspace = true
 
+# The command line is a library (`run_cli`) with two front ends: the binary below and
+# the `jennydb` command of the Python package.
+[lib]
+path = "src/lib.rs"
+
 [[bin]]
 name = "jennydb"
 path = "src/main.rs"

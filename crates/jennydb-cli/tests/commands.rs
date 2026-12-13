@@ -91,6 +91,7 @@ macro_rules! snapshot {
                 (r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z", "[time]"),
                 (r#""(owner|db_user)": "[^"]*""#, r#""$1": "[role]""#),
                 (r#""next_cursor": "\d+:\[id\]""#, r#""next_cursor": "[cursor]""#),
+                (r#""version": "\d+\.\d+\.\d+""#, r#""version": "[version]""#),
             ],
             prepend_module_to_snapshot => false,
         }, {

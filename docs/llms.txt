@@ -55,11 +55,16 @@ On an error, do what error.hint says. It names the tool to call next.
 
 ## MCP tools
 
-Start the server with `jennydb mcp` (standard input and output). Configuration:
+Start the server with `uvx jennydb mcp` (standard input and output; uv fetches the
+Python package `jennydb`, nothing is installed first). Configuration:
 
-    {"mcpServers": {"jennydb": {"command": "jennydb", "args": ["mcp"],
+    {"mcpServers": {"jennydb": {"command": "uvx", "args": ["jennydb", "mcp"],
       "env": {"JENNYDB_URL": "postgresql://agent_a17@db.internal/research",
               "JENNYDB_AGENT": "a17"}}}}
+
+With the standalone binary or after `pip install jennydb`, the command is `jennydb mcp`
+("command": "jennydb", "args": ["mcp"]). The database must have been set up once with
+`jennydb init`.
 
 - jennydb_status(): who you are, your default branch, your branches, the head of main.
 - jennydb_branch(task?, name?, from?): get your own branch, created from main if

@@ -1,0 +1,48 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.graphuofm/jennydb",
+  "title": "JennyDB",
+  "description": "Git-style versioned memory for AI agents in your Postgres: branches, merges, dedup, provenance.",
+  "version": "0.1.1",
+  "repository": {
+    "url": "https://github.com/graphuofm/JennyDB",
+    "source": "github"
+  },
+  "websiteUrl": "https://github.com/graphuofm/JennyDB",
+  "packages": [
+    {
+      "registryType": "pypi",
+      "registryBaseUrl": "https://pypi.org",
+      "identifier": "jennydb",
+      "version": "0.1.1",
+      "runtimeHint": "uvx",
+      "transport": {
+        "type": "stdio"
+      },
+      "packageArguments": [
+        {
+          "type": "positional",
+          "value": "mcp"
+        }
+      ],
+      "environmentVariables": [
+        {
+          "name": "JENNYDB_URL",
+          "description": "Postgres connection string of a database set up with `jennydb init`, for example postgresql://agent@host:5432/dbname?sslmode=verify-full",
+          "isRequired": true,
+          "isSecret": true
+        },
+        {
+          "name": "JENNYDB_AGENT",
+          "description": "The agent's name, recorded in history and provenance. Default: the MCP client's name plus a random suffix.",
+          "isRequired": false
+        },
+        {
+          "name": "JENNYDB_MODEL",
+          "description": "The model the agent runs on, recorded with every fact.",
+          "isRequired": false
+        }
+      ]
+    }
+  ]
+}
