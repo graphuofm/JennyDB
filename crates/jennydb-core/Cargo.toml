@@ -7,7 +7,10 @@ rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
-publish.workspace = true
+readme = "README.md"
+keywords = ["postgres", "agents", "versioning", "content-addressed", "deduplication"]
+categories = ["database", "encoding"]
+publish = true   # the only crate on crates.io (SPEC 13.4): the reference for the format
 
 [lints]
 workspace = true

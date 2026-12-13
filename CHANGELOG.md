@@ -4,6 +4,12 @@ Every release of JennyDB, newest first. Three version numbers are kept apart: th
 software version (below), the object `format_version`, and the schema migrations.
 `jennydb version` prints all three.
 
+## Unreleased
+
+- Dependencies: `serde` 1.0.230, because 1.0.229 was withdrawn by its authors.
+- The Python package has a project page on PyPI.
+- `jennydb-core` 0.1.0 is on crates.io.
+
 ## 0.1.0 (2026-12-12)
 
 The first release.

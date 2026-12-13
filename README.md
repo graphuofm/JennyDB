@@ -50,7 +50,7 @@ not yet run in production anywhere.
 
 | | |
 |---|---|
-| Releases | [GitHub Releases](https://github.com/graphuofm/JennyDB/releases): a static Linux binary and Python wheels. The Python package is also on [PyPI](https://pypi.org/project/jennydb/). Changes are listed in [CHANGELOG.md](CHANGELOG.md). |
+| Releases | [GitHub Releases](https://github.com/graphuofm/JennyDB/releases): a static Linux binary and Python wheels. The Python package is also on [PyPI](https://pypi.org/project/jennydb/), and the format library `jennydb-core` on [crates.io](https://crates.io/crates/jennydb-core). Changes are listed in [CHANGELOG.md](CHANGELOG.md). |
 | Object format | Format version 1, fixed by the test vectors in `testdata/vectors/`. Ids written by 0.1 stay valid. |
 | Database schema | Migrations `0001` to `0003` are released. Later versions only add migrations, and `jennydb init` applies them. |
 | Permissions | Hardened and attacked by independent reviewers, see [docs/security.md](docs/security.md). |
