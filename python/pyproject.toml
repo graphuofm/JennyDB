@@ -6,6 +6,7 @@ build-backend = "maturin"
 name = "jennydb"
 version = "0.1.0"
 description = "Versioned, deduplicated agent work in your existing Postgres."
+readme = "README.md"   # the project page on PyPI
 requires-python = ">=3.9"
 authors = [{ name = "Jiacheng Ding" }, { name = "Xiaofei Zhang" }]
 # Source-available: free to use, not to resell as a competing product. A copy of

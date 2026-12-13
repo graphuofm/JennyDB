@@ -50,7 +50,7 @@ not yet run in production anywhere.
 
 | | |
 |---|---|
-| Releases | [GitHub Releases](https://github.com/graphuofm/JennyDB/releases): a static Linux binary and Python wheels. Changes are listed in [CHANGELOG.md](CHANGELOG.md). Not on PyPI or crates.io yet. |
+| Releases | [GitHub Releases](https://github.com/graphuofm/JennyDB/releases): a static Linux binary and Python wheels. The Python package is also on [PyPI](https://pypi.org/project/jennydb/). Changes are listed in [CHANGELOG.md](CHANGELOG.md). |
 | Object format | Format version 1, fixed by the test vectors in `testdata/vectors/`. Ids written by 0.1 stay valid. |
 | Database schema | Migrations `0001` to `0003` are released. Later versions only add migrations, and `jennydb init` applies them. |
 | Permissions | Hardened and attacked by independent reviewers, see [docs/security.md](docs/security.md). |
@@ -159,12 +159,11 @@ The SDK is a thin, synchronous layer over the same Rust core as the command line
 subclasses of `jennydb.Error` with `code`, `message` and `hint`, one class per code
 (`jennydb.RefConflict`, `jennydb.LeaseHeld`, ...). Type stubs are included.
 
-It is not on PyPI yet. Install the wheel of a release (Linux x86_64 and arm64, macOS;
-Python 3.9 or newer):
+Install it from [PyPI](https://pypi.org/project/jennydb/) (Linux x86_64 and arm64,
+macOS; Python 3.9 or newer):
 
 ```sh
-pip install jennydb --no-index \
-  --find-links https://github.com/graphuofm/JennyDB/releases/expanded_assets/v0.1.0
+pip install jennydb
 ```
 
 Or build it from this repository: `cd python && pip install maturin && maturin develop --release`.

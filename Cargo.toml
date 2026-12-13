@@ -12,7 +12,7 @@ rust-version = "1.88"   # 1.87+ is needed for the patched ctutils (RUSTSEC-2026-
 authors = ["Jiacheng Ding", "Xiaofei Zhang"]
 license = "FSL-1.1-ALv2"   # source-available; see LICENSE.md and SPEC A.6
 repository = "https://github.com/graphuofm/JennyDB"
-publish = false   # releases are GitHub Releases for now; crates.io needs an account (SPEC A.6)
+publish = false   # released on GitHub and PyPI; crates.io needs an account (SPEC A.6)
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
