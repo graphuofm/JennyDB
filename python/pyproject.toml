@@ -1,5 +1,5 @@
 [build-system]
-requires = ["maturin>=1.7,<2"]
+requires = ["maturin>=1.13,<2"]   # 1.13+: licence expression and licence files in the wheel
 build-backend = "maturin"
 
 [project]
@@ -8,6 +8,21 @@ version = "0.1.0"
 description = "Versioned, deduplicated agent work in your existing Postgres."
 requires-python = ">=3.9"
 authors = [{ name = "Jiacheng Ding" }, { name = "Xiaofei Zhang" }]
+# Source-available: free to use, not to resell as a competing product. A copy of
+# ../LICENSE.md, because a package may only ship files from its own folder.
+license = "FSL-1.1-ALv2"
+license-files = ["LICENSE.md"]
+keywords = ["postgres", "agents", "mcp", "versioning", "deduplication"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Rust",
+    "Topic :: Database",
+]
+
+[project.urls]
+Repository = "https://github.com/graphuofm/JennyDB"
+Changelog = "https://github.com/graphuofm/JennyDB/blob/main/CHANGELOG.md"
 
 [project.optional-dependencies]
 # The tests create and drop databases, which needs a Postgres driver.

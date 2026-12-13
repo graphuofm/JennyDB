@@ -4,8 +4,7 @@ JennyDB lives inside your Postgres and is used by many agents that are only part
 trusted: an agent can be wrong, and it can be manipulated by text it reads. This page
 says what the database enforces, what it cannot enforce, and how to deploy accordingly.
 
-Status: JennyDB is in early development. This page describes what the current code
-enforces.
+Status: this page describes what JennyDB 0.1 enforces.
 
 ## Roles
 

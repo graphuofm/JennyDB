@@ -43,19 +43,20 @@ print(db.stats().dedup_ratio)
   errors that say what to do next, writes that are safe to retry.
 - **Light.** One binary (CLI and MCP server) and a Python SDK, both on a Rust core.
 
-## Status: early development
+## Status: 0.1, the first release
 
-JennyDB is being built in the open and is **not ready for use**.
+JennyDB is young. Version 0.1 is complete enough to evaluate and to build on; it has
+not yet run in production anywhere.
 
 | | |
 |---|---|
-| Object format | Implemented, **not frozen**. Ids may still change. |
-| Database schema | Migrations exist, **not released**. They may still change. |
+| Releases | [GitHub Releases](https://github.com/graphuofm/JennyDB/releases): a static Linux binary and Python wheels. Changes are listed in [CHANGELOG.md](CHANGELOG.md). Not on PyPI or crates.io yet. |
+| Object format | Format version 1, fixed by the test vectors in `testdata/vectors/`. Ids written by 0.1 stay valid. |
+| Database schema | Migrations `0001` to `0003` are released. Later versions only add migrations, and `jennydb init` applies them. |
 | Permissions | Hardened and attacked by independent reviewers, see [docs/security.md](docs/security.md). |
-| Releases | None. Nothing is published to PyPI or crates.io. |
 | Tested on | Linux, with Postgres 15, 16, 17 and 18 in CI. Not yet tested on Amazon RDS or behind a connection pooler. |
 | Platforms | Linux x86_64 and arm64 are what JennyDB is built and tested for. It also builds on macOS, on a best-effort basis. |
-| License | Not chosen yet. Until a license is added, the code is here to be read. |
+| License | [Functional Source License 1.1](LICENSE.md): free to use, modify and run inside your company; not to be resold as a competing product. See [License](#license). |
 
 What exists today:
 
@@ -72,19 +73,29 @@ What exists today:
 | Garbage collection (`jennydb gc`) | done |
 | Command line: every command, `--json`, exit codes, `jennydb.toml` | done |
 | MCP server (`jennydb mcp`): 12 tools over stdio | done |
-| Python SDK (`import jennydb`), typed, one abi3 wheel for Python 3.9+ | done, not on PyPI |
+| Python SDK (`import jennydb`), typed, one abi3 wheel for Python 3.9+ | done |
 | Benchmarks, examples, a one-page guide for language models | done |
 
-## Try what is there
+## Install
 
-You need Rust 1.88 or newer and a Postgres 15+ database.
+The command line and MCP server are one static binary. On Linux (x86_64 or arm64) or
+macOS:
 
 ```sh
-cargo build --release -p jennydb-cli        # builds target/release/jennydb
+curl -fsSL https://raw.githubusercontent.com/graphuofm/JennyDB/main/install.sh | sh
+```
 
+It downloads the latest release, checks its SHA-256 and puts `jennydb` into
+`~/.local/bin` (`JENNYDB_INSTALL_DIR` changes the folder, `JENNYDB_VERSION=v0.1.0`
+picks a release). To build it yourself you need Rust 1.88 or newer:
+`cargo build --release -p jennydb-cli`.
+
+Then point it at a Postgres 15+ database:
+
+```sh
 export JENNYDB_URL='postgresql://user:password@host:5432/dbname?sslmode=verify-full'
-./target/release/jennydb init               # creates the jennydb schema and the branch main
-./target/release/jennydb doctor             # checks the installation, says how to fix problems
+jennydb init               # creates the jennydb schema and the branch main
+jennydb doctor             # checks the installation, says how to fix problems
 ```
 
 Then, as an agent or by hand:
@@ -148,14 +159,15 @@ The SDK is a thin, synchronous layer over the same Rust core as the command line
 subclasses of `jennydb.Error` with `code`, `message` and `hint`, one class per code
 (`jennydb.RefConflict`, `jennydb.LeaseHeld`, ...). Type stubs are included.
 
-It is not on PyPI yet. To build it from this repository:
+It is not on PyPI yet. Install the wheel of a release (Linux x86_64 and arm64, macOS;
+Python 3.9 or newer):
 
 ```sh
-cd python
-python -m venv .venv && . .venv/bin/activate
-pip install maturin
-maturin develop --release                      # builds and installs the jennydb package
+pip install jennydb --no-index \
+  --find-links https://github.com/graphuofm/JennyDB/releases/expanded_assets/v0.1.0
 ```
+
+Or build it from this repository: `cd python && pip install maturin && maturin develop --release`.
 
 ### Connecting
 
@@ -209,12 +221,29 @@ The Python tests use the same server:
 cd python && pip install maturin pytest 'psycopg[binary]' && maturin develop && pytest
 ```
 
-The byte format is a hard contract once released: the vectors in
+The byte format is a hard contract: the vectors in
 [testdata/vectors](testdata/vectors) pin it, and its fine print is listed in
 [testdata/vectors/README.md](testdata/vectors/README.md). Comments in the code cite
-sections of the design specification ("SPEC 4.3"); the specification will be published
-with the first release.
+sections of the design specification ("SPEC 4.3"), which is not part of this
+repository.
 
 ## Authors
 
 JennyDB is developed jointly by Jiacheng Ding and Prof. Xiaofei Zhang.
+
+## License
+
+JennyDB is source-available under the [Functional Source License, Version 1.1, ALv2
+Future License](LICENSE.md) (FSL-1.1-ALv2). In short:
+
+- You may use, modify and redistribute it for any purpose, including in production
+  and inside commercial products, **except** to offer a commercial product or
+  service that competes with JennyDB (one that substitutes for it or offers
+  substantially the same functionality).
+- Each release becomes Apache-2.0 two years after it is published.
+
+For a use the license does not allow, ask for a commercial license by opening an
+issue. The license text decides; this summary does not.
+
+Copyright 2026 Jiacheng Ding and Xiaofei Zhang. Contributions:
+[CONTRIBUTING.md](CONTRIBUTING.md).
