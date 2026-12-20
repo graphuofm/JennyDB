@@ -62,40 +62,66 @@ Python package `jennydb`, nothing is installed first). Configuration:
       "env": {"JENNYDB_URL": "postgresql://agent_a17@db.internal/research",
               "JENNYDB_AGENT": "a17"}}}}
 
+query, read and log also accept "branch" for "ref", and merge accepts "branch" for
+"source". A branch made without a task is named after today's date in UTC.
+
 With the standalone binary or after `pip install jennydb`, the command is `jennydb mcp`
 ("command": "jennydb", "args": ["mcp"]). The database must have been set up once with
 `jennydb init`.
 
-- jennydb_status(): who you are, your default branch, your branches, the head of main.
+- jennydb_status(): who you are, your default branch, your branches, the head of main,
+  and the claims that are held (key, holder, expires_at).
 - jennydb_branch(task?, name?, from?): get your own branch, created from main if
   needed. Returns branch, head, created. The first call settles your default branch.
 - jennydb_put(branch?, nodes, message?, idempotency_key?): save facts and commit them.
-  Each node: {kind, content?, content_type?, attrs?, derived_from?, path?}. content is
+  Each node: {kind, content?, content_type?, attrs?, derived_from?, path?}.
+  derived_from may name an earlier fact of the same call as "$0", "$1", ... content is
   a string (text), an object or array (JSON), or {"base64": "..."} (binary). At most
   100 nodes and 16 MiB per call. Returns commit and, for each node, id, short_id and
   deduped (true if it was already stored).
 - jennydb_retract(branch?, node_ids, message?): withdraw facts from your branch.
   History is kept.
-- jennydb_query(ref?, kind?, where?, limit?, cursor?): list facts visible on a branch
-  (default "main"), newest first, with a preview of at most 500 characters. where
-  matches attrs, like {"topic": "lemma-42"}. limit is 20 by default, at most 100;
-  pass next_cursor as cursor for the next page.
-- jennydb_read(node_id? | ref? + path, full?, max_chars?): the content of one fact,
-  by id or by path. Returns node, content, truncated. Up to 4000 characters unless
-  full is true or max_chars says otherwise.
+- jennydb_query(ref?, kind?, where?, path_prefix?, include_replaced?, fields?,
+  preview_chars?, limit?, cursor?): list facts visible on a branch (default "main"),
+  newest first, with a preview of at most 500 characters and the paths that point at
+  each. where matches attrs, like {"topic": "lemma-42"}; path_prefix matches paths,
+  like "chunni/C5/". A path written again lists only its current version unless
+  include_replaced is true. fields picks what each item carries, like ["short_id",
+  "paths", "attrs"]. Returns items, next_cursor and total. limit is 20 by default, at
+  most 100; pass next_cursor as cursor for the next page.
+- jennydb_read(node_id? | ref? + path | ref? + paths, full?, max_chars?): the content
+  of one fact, by id or by path, or of up to 50 paths at once (items). Returns node,
+  content, truncated. Up to 4000 characters unless full is true or max_chars says
+  otherwise. JSON comes back as JSON (keys in canonical order); JSON cut short comes
+  back as text with truncated true.
 - jennydb_log(ref?, limit?): recent commits of a branch.
 - jennydb_diff(a, b, limit?): facts visible on one branch and not on the other, and
   paths that differ.
 - jennydb_why(node_id, depth?): the facts a fact was derived from, level by level,
   with the agent and model that produced each.
-- jennydb_merge(source?, into?): submit a branch (default: yours) into "main" (or
-  another target). A protected target returns request_id and status "queued". Your
-  own unprotected branch is merged at once and returns status "done".
-- jennydb_merge_status(request_id): queued, running, done (with result_commit), or
-  failed (with error).
-- jennydb_claim(key, ttl_seconds?, release?): claim a task key (600 seconds by
-  default; claim again to extend), or release it. Returns claimed, holder,
-  expires_at. claimed is false when another agent holds the key.
+- jennydb_merge(source?, into?, wait_seconds?): submit a branch (default: yours) into
+  "main" (or another target). A protected target queues a request and waits up to
+  wait_seconds (default 20) for it. Your own unprotected branch is merged at once.
+- jennydb_merge_status(request_id, wait_seconds?): queued, running, done (with
+  result_commit), or failed (with error). A done merge has outcome (fast_forward,
+  merged, already_merged) and conflicts: paths where the target kept its own value,
+  so your version did not get in. Read note: it says what to do.
+- jennydb_claim(key, ttl_seconds?, release?, claim_id?): claim a task key (an hour
+  by default; claim again with claim_id to extend), or release it. Returns
+  claimed, holder, claim_id, expires_at. claimed is false when another agent holds
+  the key.
+
+Several agents may share one server (the subagents of one session do). So: once more
+than one branch has been made through it, put, retract and merge need the branch
+named (the one jennydb_branch returned to you); and a claim already held under your
+name by another call is reported as held. Keep the claim_id that jennydb_claim
+returns: pass it to extend or release your claim. Every tool also accepts agent?,
+your own short name like "A3", to act as <server agent>.A3 with your own branches.
+
+In Claude Code, `jennydb hook settings` prints hooks for .claude/settings.json that
+fill in agent for you with Claude Code's own id of the calling (sub)agent, and keep
+every tool call and final report on runs/<agent>. With them, do not set agent
+yourself. jennydb_why then shows each author's run branch.
 
 No tool can write a protected branch, delete a branch or collect garbage.
 

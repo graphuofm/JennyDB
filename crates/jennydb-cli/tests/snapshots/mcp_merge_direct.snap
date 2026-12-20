@@ -9,5 +9,6 @@ expression: value
   "source": "agents/a17/side",
   "into": "agents/a17/lemma-42",
   "outcome": "merged",
-  "conflicts": []
+  "conflicts": [],
+  "note": null
 }

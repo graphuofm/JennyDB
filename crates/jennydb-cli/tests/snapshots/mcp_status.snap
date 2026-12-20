@@ -13,5 +13,7 @@ expression: value
     "nodes": 3,
     "commits": 4,
     "branches": 2
-  }
+  },
+  "claims": [],
+  "claims_total": 0
 }

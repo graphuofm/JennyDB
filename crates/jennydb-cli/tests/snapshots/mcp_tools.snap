@@ -9,7 +9,12 @@ expression: value
     "inputSchema": {
       "type": "object",
       "additionalProperties": false,
-      "properties": {}
+      "properties": {
+        "agent": {
+          "type": "string",
+          "description": "Optional: your own short name, like \"A3\", when several agents share this connection (for example the subagents of one session). Then pass it in every call: you get your own branch prefix and default branch, and history names you."
+        }
+      }
     },
     "annotations": {
       "readOnlyHint": true,
@@ -25,9 +30,13 @@ expression: value
       "type": "object",
       "additionalProperties": false,
       "properties": {
+        "agent": {
+          "type": "string",
+          "description": "Optional: your own short name, like \"A3\", when several agents share this connection (for example the subagents of one session). Then pass it in every call: you get your own branch prefix and default branch, and history names you."
+        },
         "task": {
           "type": "string",
-          "description": "A short name for the piece of work, like \"lemma-42\". Your branch is then agents/<you>/<task>. Defaults to today's date."
+          "description": "A short name for the piece of work, like \"lemma-42\". Your branch is then agents/<you>/<task>. Defaults to today's date in UTC, like \"20261214\"."
         },
         "name": {
           "type": "string",
@@ -53,6 +62,10 @@ expression: value
       "type": "object",
       "additionalProperties": false,
       "properties": {
+        "agent": {
+          "type": "string",
+          "description": "Optional: your own short name, like \"A3\", when several agents share this connection (for example the subagents of one session). Then pass it in every call: you get your own branch prefix and default branch, and history names you."
+        },
         "branch": {
           "type": "string",
           "description": "The branch to write to. Defaults to your default branch (see jennydb_branch)."
@@ -79,7 +92,7 @@ expression: value
                 "additionalProperties": true
               },
               "derived_from": {
-                "description": "The ids of the facts this one is based on, as returned by jennydb_query or by an earlier jennydb_put (not facts from this same call). Full ids or prefixes of at least 8 characters.",
+                "description": "The ids of the facts this one is based on, as returned by jennydb_query or by an earlier jennydb_put: full ids or prefixes of at least 8 characters. For a fact earlier in this same call, use its position: \"$0\" for the first.",
                 "type": "array",
                 "items": {
                   "type": "string"
@@ -124,6 +137,10 @@ expression: value
       "type": "object",
       "additionalProperties": false,
       "properties": {
+        "agent": {
+          "type": "string",
+          "description": "Optional: your own short name, like \"A3\", when several agents share this connection (for example the subagents of one session). Then pass it in every call: you get your own branch prefix and default branch, and history names you."
+        },
         "branch": {
           "type": "string",
           "description": "The branch to change. Defaults to your default branch (see jennydb_branch)."
@@ -158,9 +175,13 @@ expression: value
       "type": "object",
       "additionalProperties": false,
       "properties": {
+        "agent": {
+          "type": "string",
+          "description": "Your own short name, as in jennydb_put. Accepted here so that every call can carry it; reading does not depend on it."
+        },
         "ref": {
           "type": "string",
-          "description": "The branch, tag or commit id to look at. Defaults to \"main\"."
+          "description": "The branch, tag or commit id to look at. Defaults to \"main\". (\"branch\" is accepted too.)"
         },
         "kind": {
           "type": "string",
@@ -170,6 +191,27 @@ expression: value
           "type": "object",
           "additionalProperties": true,
           "description": "Only facts whose attrs contain these values, like {\"topic\": \"lemma-42\"}."
+        },
+        "path_prefix": {
+          "type": "string",
+          "description": "Only facts that a path starting with this points at, like \"chunni/C5/\". Each item lists its paths, so this also lists the paths under a prefix."
+        },
+        "include_replaced": {
+          "type": "boolean",
+          "description": "Set to true to also list replaced versions: facts a path used to point at before it was written again. By default only the current version is listed."
+        },
+        "fields": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Return only these fields of each fact, like [\"short_id\", \"paths\", \"attrs\"], to keep long lists small. Fields: id, short_id, kind, content_type, size, attrs, derived_from, canonical_key, preview, created_at, paths."
+        },
+        "preview_chars": {
+          "type": "integer",
+          "maximum": 500,
+          "minimum": 0,
+          "description": "Cut each preview to this many characters (at most 500, the default; 0 for none)."
         },
         "limit": {
           "type": "integer",
@@ -197,17 +239,28 @@ expression: value
       "type": "object",
       "additionalProperties": false,
       "properties": {
+        "agent": {
+          "type": "string",
+          "description": "Your own short name, as in jennydb_put. Accepted here so that every call can carry it; reading does not depend on it."
+        },
         "node_id": {
           "type": "string",
           "description": "The id of the fact to read: a full id or a prefix of at least 8 characters. Give either node_id or path."
         },
         "ref": {
           "type": "string",
-          "description": "With path: the branch, tag or commit id on which to look the path up. Defaults to \"main\"."
+          "description": "With path: the branch, tag or commit id on which to look the path up. Defaults to \"main\". (\"branch\" is accepted too.)"
         },
         "path": {
           "type": "string",
           "description": "A named path like \"plan/current\", instead of node_id."
+        },
+        "paths": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Several named paths to read in one call, at most 50, instead of path. Returns items, one per path, each with its content or its error."
         },
         "full": {
           "type": "boolean",
@@ -215,7 +268,7 @@ expression: value
         },
         "max_chars": {
           "type": "integer",
-          "description": "How many characters of content to return when full is not set. Defaults to 4000.",
+          "description": "How many characters of content to return when full is not set. Defaults to 4000. JSON content that fits comes back as JSON; JSON cut short comes back as text, with truncated true.",
           "minimum": 1
         }
       }
@@ -234,9 +287,13 @@ expression: value
       "type": "object",
       "additionalProperties": false,
       "properties": {
+        "agent": {
+          "type": "string",
+          "description": "Your own short name, as in jennydb_put. Accepted here so that every call can carry it; reading does not depend on it."
+        },
         "ref": {
           "type": "string",
-          "description": "The branch, tag or commit id whose history to show. Defaults to \"main\"."
+          "description": "The branch, tag or commit id whose history to show. Defaults to \"main\". (\"branch\" is accepted too.)"
         },
         "limit": {
           "type": "integer",
@@ -260,6 +317,10 @@ expression: value
       "type": "object",
       "additionalProperties": false,
       "properties": {
+        "agent": {
+          "type": "string",
+          "description": "Your own short name, as in jennydb_put. Accepted here so that every call can carry it; reading does not depend on it."
+        },
         "a": {
           "type": "string",
           "description": "The first branch, tag or commit id, like \"main\"."
@@ -294,6 +355,10 @@ expression: value
       "type": "object",
       "additionalProperties": false,
       "properties": {
+        "agent": {
+          "type": "string",
+          "description": "Your own short name, as in jennydb_put. Accepted here so that every call can carry it; reading does not depend on it."
+        },
         "node_id": {
           "type": "string",
           "description": "The id of the fact to explain: a full id or a prefix of at least 8 characters."
@@ -323,13 +388,23 @@ expression: value
       "type": "object",
       "additionalProperties": false,
       "properties": {
+        "agent": {
+          "type": "string",
+          "description": "Optional: your own short name, like \"A3\", when several agents share this connection (for example the subagents of one session). Then pass it in every call: you get your own branch prefix and default branch, and history names you."
+        },
         "source": {
           "type": "string",
-          "description": "The branch to submit. Defaults to your default branch (see jennydb_branch)."
+          "description": "The branch to submit. Defaults to your default branch (see jennydb_branch). (\"branch\" is accepted too.)"
         },
         "into": {
           "type": "string",
           "description": "The branch to merge into. Defaults to \"main\"."
+        },
+        "wait_seconds": {
+          "type": "integer",
+          "maximum": 120,
+          "minimum": 0,
+          "description": "How long to wait for a queued merge to finish before answering, in seconds. Defaults to 20, at most 120; 0 answers at once."
         }
       }
     },
@@ -347,9 +422,19 @@ expression: value
       "type": "object",
       "additionalProperties": false,
       "properties": {
+        "agent": {
+          "type": "string",
+          "description": "Your own short name, as in jennydb_put. Accepted here so that every call can carry it; reading does not depend on it."
+        },
         "request_id": {
           "type": "integer",
           "description": "The request_id returned by jennydb_merge."
+        },
+        "wait_seconds": {
+          "type": "integer",
+          "maximum": 120,
+          "minimum": 0,
+          "description": "How long to wait for the merge to finish before answering, in seconds. Defaults to 0 (answer at once), at most 120."
         }
       },
       "required": [
@@ -370,18 +455,26 @@ expression: value
       "type": "object",
       "additionalProperties": false,
       "properties": {
+        "agent": {
+          "type": "string",
+          "description": "Optional: your own short name, like \"A3\", when several agents share this connection (for example the subagents of one session). Then pass it in every call: you get your own branch prefix and default branch, and history names you."
+        },
         "key": {
           "type": "string",
           "description": "A name for the task that every agent would use for it, like \"lemma-42\"."
         },
         "ttl_seconds": {
           "type": "integer",
-          "description": "Seconds until the claim expires by itself. Defaults to 600. Claim again to extend.",
+          "description": "Seconds until the claim expires by itself. Defaults to 3600 (one hour). To extend your claim, claim again with its claim_id.",
           "minimum": 1
         },
         "release": {
           "type": "boolean",
           "description": "Set to true to give the claim back instead of taking it."
+        },
+        "claim_id": {
+          "type": "string",
+          "description": "The claim_id that jennydb_claim returned to you, to extend or release that claim. Without it, a key that is already claimed is reported as held, even under your own name."
         }
       },
       "required": [

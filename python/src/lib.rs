@@ -484,6 +484,7 @@ impl Database {
             let filter = NodeFilter {
                 kind: kind.as_deref(),
                 where_attrs: where_attrs.as_deref(),
+                ..Default::default()
             };
             let page = db
                 .store

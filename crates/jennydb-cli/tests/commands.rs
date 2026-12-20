@@ -756,3 +756,91 @@ async fn numbers_are_stored_exactly_or_refused() {
     std::fs::remove_dir_all(&dir).ok();
     db.drop().await;
 }
+
+/// Issue log #1, #2, #7, #9, #10, #11, #13: small things that new users trip over.
+#[tokio::test]
+async fn small_conveniences() {
+    let Some(db) = TestDb::create().await else {
+        return;
+    };
+    let url = db.conn_string(None);
+    let u = url.as_str();
+
+    // `--version` and `-V`, as every tool answers them.
+    for flag in ["--version", "-V"] {
+        assert_eq!(ok(u, &[flag])["format_version"], 1, "{flag}");
+        let (code, out) = text(u, &[flag]);
+        assert_eq!(code, 0);
+        assert!(
+            String::from_utf8_lossy(&out).starts_with("jennydb "),
+            "{flag}"
+        );
+    }
+
+    // After the first init: how to give agents and the merge worker logins of their own.
+    let (code, out) = text(u, &["init"]);
+    assert_eq!(code, 0);
+    let out = String::from_utf8_lossy(&out);
+    assert!(
+        out.contains("IN ROLE jennydb_agent") && out.contains("merge-worker"),
+        "{out}"
+    );
+
+    // `status`, as jennydb_status shows it, with who holds what.
+    ok(u, &["claim", "paper/K7"]);
+    let status = ok(u, &["status"]);
+    assert_eq!(status["claims_total"], 1);
+    assert_eq!(status["claims"][0]["holder"], "tester");
+    assert_eq!(status["agent"], "tester");
+    assert_eq!(status["counts"]["branches"], 1);
+    assert!(status["main_head"].as_str().unwrap().len() == 64);
+
+    // `put --path` names the node in the same commit; --derived-from is --from.
+    ok(u, &["branch", "create", "w"]);
+    let source = ok(u, &["put", "w", "--kind", "source", "--text", "s"]);
+    let source = id_of(&source["nodes"][0]["id"]);
+    let put = ok(
+        u,
+        &[
+            "put",
+            "w",
+            "--kind",
+            "status",
+            "--text",
+            "C5 done",
+            "--path",
+            "chunni/C5/status",
+            "--derived-from",
+            &source,
+        ],
+    );
+    let node = id_of(&put["nodes"][0]["id"]);
+    let log = ok(u, &["log", "w"]);
+    assert_eq!(
+        log["commits"].as_array().unwrap().len(),
+        3,
+        "one commit for put and path"
+    );
+    let listed = ok(u, &["nodes", "w", "--path-prefix", "chunni/"]);
+    assert_eq!(listed["total"], 1);
+    assert_eq!(listed["items"][0]["id"], node.as_str());
+    assert_eq!(listed["items"][0]["derived_from"][0], source.as_str());
+
+    // `put --help` explains its arguments.
+    let (_, help) = text(u, &["put", "--help"]);
+    let help = String::from_utf8_lossy(&help);
+    for words in [
+        "What kind of fact",
+        "The media type",
+        "one-line description",
+        "branch to commit to",
+        "--derived-from",
+    ] {
+        assert!(help.contains(words), "{words}: {help}");
+    }
+
+    // `stats` says what its ratio means.
+    let (_, stats) = text(u, &["stats"]);
+    assert!(String::from_utf8_lossy(&stats).contains("produced/stored"));
+    db.drop().await;
+}

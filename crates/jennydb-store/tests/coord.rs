@@ -359,3 +359,27 @@ async fn coordination_needs_an_initialized_database() {
     );
     db.drop().await;
 }
+
+/// Issue log #21: who holds what, without knowing the keys.
+#[tokio::test]
+async fn active_claims_are_listed() {
+    let Some((db, store)) = setup().await else {
+        return;
+    };
+    assert_eq!(store.leases(10).await.unwrap(), (Vec::new(), 0));
+    for (key, holder) in [
+        ("paper/K7", "dagj#1"),
+        ("paper/A3", "dagj#2"),
+        ("paper/S8", "b22"),
+    ] {
+        store.claim(key, holder, 600).await.unwrap().unwrap();
+    }
+    store.claim("gone", "x", 1).await.unwrap().unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    let (listed, total) = store.leases(2).await.unwrap();
+    assert_eq!(total, 3, "the expired one is not counted");
+    let keys: Vec<&str> = listed.iter().map(|l| l.key.as_str()).collect();
+    assert_eq!(keys, ["paper/A3", "paper/K7"]);
+    assert_eq!(listed[0].holder, "dagj#2");
+    db.drop().await;
+}

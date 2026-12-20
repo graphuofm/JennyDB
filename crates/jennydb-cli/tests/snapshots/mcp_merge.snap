@@ -6,6 +6,9 @@ expression: value
   "request_id": 2,
   "status": "queued",
   "result_commit": null,
+  "error": null,
   "source": "agents/a17/lemma-42",
-  "into": "main"
+  "into": "main",
+  "ahead": 0,
+  "note": "Not finished yet. Check again with jennydb_merge_status, request_id 2, wait_seconds 60."
 }

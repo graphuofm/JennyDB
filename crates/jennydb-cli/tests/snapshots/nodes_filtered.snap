@@ -21,5 +21,6 @@ expression: "ok(u,\n&[\"nodes\", \"agents/t/work\", \"--kind\", \"lemma\", \"--w
       "created_at": "[time]"
     }
   ],
-  "next_cursor": null
+  "next_cursor": null,
+  "total": 1
 }

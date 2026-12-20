@@ -16,7 +16,8 @@ expression: value
       "derived_from": [],
       "canonical_key": null,
       "preview": "Lemma 42 holds for n = 2.",
-      "created_at": "[time]"
+      "created_at": "[time]",
+      "paths": []
     },
     {
       "id": "[id]",
@@ -30,8 +31,10 @@ expression: value
       "derived_from": [],
       "canonical_key": null,
       "preview": "Lemma 42 holds for n = 1.",
-      "created_at": "[time]"
+      "created_at": "[time]",
+      "paths": []
     }
   ],
-  "next_cursor": null
+  "next_cursor": null,
+  "total": 2
 }

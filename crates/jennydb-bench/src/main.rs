@@ -352,7 +352,7 @@ async fn tree(store: &Store, steps: usize, prune_percent: u64) -> Result<Value> 
         let t = Instant::now();
         let filter = NodeFilter {
             kind: Some("state"),
-            where_attrs: None,
+            ..Default::default()
         };
         let mut visible = 0usize;
         let mut cursor: Option<String> = None;

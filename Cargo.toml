@@ -6,7 +6,7 @@ members = ["crates/*"]
 exclude = ["python"]
 
 [workspace.package]
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 rust-version = "1.88"   # 1.87+ is needed for the patched ctutils (RUSTSEC-2026-0385)
 authors = ["Jiacheng Ding", "Xiaofei Zhang"]

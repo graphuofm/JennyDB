@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "jennydb"
-version = "0.1.1"
+version = "0.1.2"
 description = "Versioned, deduplicated agent work in your existing Postgres."
 readme = "README.md"   # the project page on PyPI
 requires-python = ">=3.9"

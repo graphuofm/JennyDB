@@ -8,5 +8,8 @@ expression: value
   "result_commit": "[id]",
   "error": null,
   "source": "agents/a17/lemma-42",
-  "into": "main"
+  "into": "main",
+  "outcome": "fast_forward",
+  "conflicts": [],
+  "note": null
 }

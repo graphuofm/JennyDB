@@ -82,6 +82,121 @@ pub async fn enqueue(
     Ok(request_from(&row))
 }
 
+/// A request with what it did, or where it stands: what an agent that submitted it
+/// needs in order to know whether its work is in the target.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequestReport {
+    pub request: MergeRequest,
+    /// For a request that is `done`: `fast_forward`, `merged`, or `already_merged`
+    /// (nothing on the source was new to the target).
+    pub outcome: Option<&'static str>,
+    /// For a request that is `done`: the paths this merge recorded as conflicts. The
+    /// target kept its own value for each; the source's value did not get in.
+    pub conflicts: Vec<String>,
+    /// For a request that is `queued` or `running`: how many requests go before it.
+    pub ahead: Option<i64>,
+    /// Seconds since the request was queued.
+    pub waited_seconds: i64,
+}
+
+/// Looks up a request and works out what it did. Nothing is stored for this beyond the
+/// request itself: the merge commit a worker makes for a request has the request's
+/// source commit as its second parent, and the conflicts it records name that commit.
+pub async fn request_report(store: &Store, id: i64) -> Result<RequestReport> {
+    let client = store.connection().await?;
+    let pg = |e: tokio_postgres::Error| from_pg(&e);
+    let row = client
+        .query_opt(
+            &format!(
+                "SELECT {REQUEST_COLUMNS}, source_commit::bytea, \
+                 floor(extract(epoch FROM now() - enqueued_at))::bigint \
+                 FROM jennydb.merge_queue WHERE id = $1"
+            ),
+            &[&id],
+        )
+        .await
+        .map_err(pg)?
+        .ok_or_else(|| {
+            Error::invalid_argument("request_id", "there is no merge request with this id")
+        })?;
+    let request = request_from(&row);
+    let source_commit = ObjectId::from_slice(row.get::<_, &[u8]>(7));
+    let waited_seconds: i64 = row.get(8);
+    let mut report = RequestReport {
+        request,
+        outcome: None,
+        conflicts: Vec::new(),
+        ahead: None,
+        waited_seconds,
+    };
+    match report.request.status.as_str() {
+        "queued" | "running" => {
+            let ahead: i64 = client
+                .query_one(
+                    "SELECT count(*) FROM jennydb.merge_queue \
+                     WHERE status IN ('queued', 'running') AND id < $1",
+                    &[&id],
+                )
+                .await
+                .map_err(pg)?
+                .get(0);
+            report.ahead = Some(ahead);
+        }
+        "done" => {
+            let (Some(result), Some(source)) = (report.request.result_commit, source_commit) else {
+                return Ok(report);
+            };
+            // A request that found its source already merged reports the target's head,
+            // which an earlier request made. That commit, and its conflicts, belong to
+            // the earliest request that reports it.
+            let first: Option<i64> = client
+                .query_one(
+                    "SELECT min(id) FROM jennydb.merge_queue \
+                     WHERE status = 'done' AND target = $1 AND result_commit = $2::bytea",
+                    &[&report.request.target, &result.as_bytes().as_slice()],
+                )
+                .await
+                .map_err(pg)?
+                .get(0);
+            if first.is_some_and(|first| first != id) {
+                report.outcome = Some("already_merged");
+                return Ok(report);
+            }
+            if result == source {
+                report.outcome = Some("fast_forward");
+                return Ok(report);
+            }
+            let made_here = client
+                .query_opt(
+                    "SELECT 1 FROM jennydb.commit_parents \
+                     WHERE commit_id = $1::bytea AND ord = 1 AND parent_id = $2::bytea",
+                    &[&result.as_bytes().as_slice(), &source.as_bytes().as_slice()],
+                )
+                .await
+                .map_err(pg)?
+                .is_some();
+            if !made_here {
+                report.outcome = Some("already_merged");
+                return Ok(report);
+            }
+            report.outcome = Some("merged");
+            report.conflicts = client
+                .query(
+                    "SELECT path FROM jennydb.conflicts \
+                     WHERE merge_commit = $1::bytea AND target = $2 ORDER BY id",
+                    &[&result.as_bytes().as_slice(), &report.request.target],
+                )
+                .await
+                .map_err(pg)?
+                .iter()
+                .map(|r| r.get(0))
+                .collect();
+        }
+        _ => {}
+    }
+    Ok(report)
+}
+
 /// Looks up a request.
 pub async fn request_status(store: &Store, id: i64) -> Result<MergeRequest> {
     let client = store.connection().await?;

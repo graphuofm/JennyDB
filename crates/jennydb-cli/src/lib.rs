@@ -12,6 +12,7 @@
 //! calls [`run_cli`] through the extension module.
 
 mod config;
+pub(crate) mod hook;
 mod mcp;
 mod render;
 
@@ -116,6 +117,13 @@ enum Command {
         /// A JSON object the attrs must contain, like '{"verified": true}'.
         #[arg(long, value_name = "JSON")]
         r#where: Option<String>,
+        /// Only nodes that a path starting with this points at, like chunni/C5/.
+        #[arg(long, value_name = "PREFIX")]
+        path_prefix: Option<String>,
+        /// Leave out replaced versions: nodes a path pointed at before it was written
+        /// again.
+        #[arg(long)]
+        current: bool,
         #[arg(long, default_value_t = 50)]
         limit: usize,
         #[arg(long)]
@@ -188,6 +196,33 @@ enum Command {
     Schema,
     /// Print the software version, the object format version and the supported schema versions.
     Version,
+    /// Who you are, the head of main and how much is stored: what jennydb_status shows
+    /// an agent.
+    Status,
+    /// Claude Code hooks that record which agent did what, without the agents' help.
+    #[command(subcommand)]
+    Hook(HookCommand),
+}
+
+#[derive(Subcommand)]
+enum HookCommand {
+    /// PreToolUse: read the hook input on standard input and fill in the `agent` of a
+    /// JennyDB tool call with the caller's id. Prints nothing for any other tool.
+    Tag,
+    /// PostToolUse, SubagentStop, Stop: keep the tool call or the final report as a fact
+    /// on the caller's branch runs/<agent>. Never fails the hook.
+    Record,
+    /// Print the hooks for .claude/settings.json.
+    Settings {
+        /// Run the hooks on this host over ssh, like user@server, where JennyDB and the
+        /// database are; nothing is then needed on this machine.
+        #[arg(long, value_name = "HOST")]
+        ssh: Option<String>,
+        /// An environment variable for the hook commands, like JENNYDB_AGENT=dagj
+        /// (repeatable). Keep passwords out: they would be stored in the settings file.
+        #[arg(long = "env", value_name = "KEY=VALUE")]
+        env: Vec<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -218,7 +253,10 @@ enum BranchCommand {
 
 #[derive(Args)]
 struct PutArgs {
+    /// The branch to commit to (your own; main changes only through merges).
     branch: String,
+    /// What kind of fact this is, like claim, result, plan, note or paper_status.
+    /// Lowercase letters, digits, '.', '_' and '-'.
     #[arg(long)]
     kind: String,
     /// Read the content from this file.
@@ -230,14 +268,22 @@ struct PutArgs {
     /// `-` reads the content from standard input.
     #[arg(value_name = "-", value_parser = ["-"])]
     stdin: Option<String>,
+    /// The media type of the content, like text/markdown or application/json. Defaults
+    /// to text/plain for --text.
     #[arg(long)]
     content_type: Option<String>,
+    /// Name the node with this path in the same commit, like plan/current. Writing the
+    /// same path again replaces what it points to.
+    #[arg(long, value_name = "PATH")]
+    path: Option<String>,
     /// An attribute, as key=value. The value is JSON if it parses as JSON, else a string.
     #[arg(long = "attr", value_name = "KEY=VALUE")]
     attrs: Vec<String>,
-    /// A node this one was derived from (repeatable).
-    #[arg(long = "from", value_name = "NODE")]
+    /// A node this one was derived from (repeatable). Also --derived-from, the name
+    /// the MCP tools and import files use.
+    #[arg(long = "from", visible_alias = "derived-from", value_name = "NODE")]
     from: Vec<String>,
+    /// A one-line description of the commit.
     #[arg(short, long)]
     message: Option<String>,
 }
@@ -526,6 +572,16 @@ async fn run(cli: &Cli) -> Result<Output, Error> {
                      connection can change any branch. Run `jennydb init` without --no-roles \
                      as a user with CREATEROLE to add them.",
                 );
+            } else if !report.applied.is_empty() {
+                // Once, when the database was just set up: what to do next.
+                text.push_str(
+                    "\nNext, give each agent (or group of agents) a login of its own, and run \
+                     the merge worker as one with the merger role:\n  \
+                     CREATE ROLE agent_a17 LOGIN PASSWORD '...' IN ROLE jennydb_agent;\n  \
+                     CREATE ROLE jennydb_worker LOGIN PASSWORD '...' IN ROLE jennydb_merger;\n\
+                     Then keep `jennydb merge-worker` running (as jennydb_worker): merges into \
+                     main wait for it.",
+                );
             }
             Ok(Output::new(
                 json!({
@@ -695,11 +751,16 @@ async fn run(cli: &Cli) -> Result<Output, Error> {
                 derived_from: &derived,
                 ..NodeInput::new(&args.kind)
             })?;
+            let paths: Vec<(String, Option<ObjectId>)> = args
+                .path
+                .iter()
+                .map(|p| (p.clone(), Some(node.id)))
+                .collect();
             write_and_commit(
                 &s,
                 &args.branch,
                 std::slice::from_ref(&node),
-                &[],
+                &paths,
                 args.message.as_deref(),
             )
             .await
@@ -853,6 +914,8 @@ async fn run(cli: &Cli) -> Result<Output, Error> {
             reference,
             kind,
             r#where,
+            path_prefix,
+            current,
             limit,
             cursor,
         } => {
@@ -860,6 +923,8 @@ async fn run(cli: &Cli) -> Result<Output, Error> {
             let filter = NodeFilter {
                 kind: kind.as_deref(),
                 where_attrs: r#where.as_deref(),
+                path_prefix: path_prefix.as_deref(),
+                exclude_replaced: *current,
             };
             let page = s
                 .store
@@ -884,11 +949,16 @@ async fn run(cli: &Cli) -> Result<Output, Error> {
                     )
                 })
                 .collect();
+            let total = s.store.count_nodes(reference, &filter).await?;
             if let Some(next) = &page.next_cursor {
-                lines.push(format!("more: --cursor {next}"));
+                lines.push(format!("{total} in all; more: --cursor {next}"));
             }
             Ok(Output::new(
-                json!({ "items": page.items.iter().map(render::node).collect::<Vec<_>>(), "next_cursor": page.next_cursor }),
+                json!({
+                    "items": page.items.iter().map(render::node).collect::<Vec<_>>(),
+                    "next_cursor": page.next_cursor,
+                    "total": total,
+                }),
                 lines.join("\n"),
             ))
         }
@@ -1004,6 +1074,14 @@ async fn run(cli: &Cli) -> Result<Output, Error> {
             let tree = s.store.derivation(&id, *depth).await?;
             let ids: Vec<ObjectId> = tree.iter().map(|(n, _)| n.id).collect();
             let attestations = s.store.attestations(&ids).await?;
+            let runs = hook::run_branches(
+                &s.store,
+                &attestations
+                    .iter()
+                    .map(|a| a.agent.clone())
+                    .collect::<Vec<_>>(),
+            )
+            .await;
             let mut lines = Vec::new();
             let mut items = Vec::new();
             for (info, level) in &tree {
@@ -1030,8 +1108,11 @@ async fn run(cli: &Cli) -> Result<Output, Error> {
                         .model
                         .as_deref()
                         .map_or(String::new(), |m| format!(", model {m}"));
+                    let run = runs
+                        .get(&a.agent)
+                        .map_or(String::new(), |r| format!(", run {r}"));
                     lines.push(format!(
-                        "{indent}  by {}{model} in commit {}",
+                        "{indent}  by {}{model} in commit {}{run}",
                         a.agent,
                         short(&a.commit_id)
                     ));
@@ -1039,7 +1120,16 @@ async fn run(cli: &Cli) -> Result<Output, Error> {
                 items.push(json!({
                     "node": render::node(info),
                     "depth": level,
-                    "attestations": by.iter().map(|a| render::attestation(a)).collect::<Vec<_>>(),
+                    "attestations": by
+                        .iter()
+                        .map(|a| {
+                            let mut value = render::attestation(a);
+                            if let Some(run) = runs.get(&a.agent) {
+                                value["run"] = json!(run);
+                            }
+                            value
+                        })
+                        .collect::<Vec<_>>(),
                 }));
             }
             Ok(Output::new(json!({ "tree": items }), lines.join("\n")))
@@ -1081,13 +1171,29 @@ async fn run(cli: &Cli) -> Result<Output, Error> {
                     ))
                 }
                 MergeCommand::Status { id } => {
-                    let r = jennydb_merge::request_status(&s.store, *id).await?;
+                    let report = jennydb_merge::request_report(&s.store, *id).await?;
+                    let r = &report.request;
                     let mut text = format!(
                         "merge request {}: {} into {} is {}",
                         r.id, r.source, r.target, r.status
                     );
+                    if let Some(outcome) = report.outcome {
+                        text.push_str(&format!(" ({})", outcome.replace('_', " ")));
+                    }
                     if let Some(commit) = &r.result_commit {
                         text.push_str(&format!("\nresult commit {}", short(commit)));
+                    }
+                    if !report.conflicts.is_empty() {
+                        text.push_str(&format!(
+                            "\n{} conflict(s); {} kept its own version of: {}\nsee them with: jennydb conflicts --target {}",
+                            report.conflicts.len(),
+                            r.target,
+                            report.conflicts.join(", "),
+                            r.target
+                        ));
+                    }
+                    if let Some(ahead) = report.ahead {
+                        text.push_str(&format!("\n{ahead} request(s) ahead of it"));
                     }
                     if let Some(code) = &r.error_code {
                         text.push_str(&format!(
@@ -1107,6 +1213,9 @@ async fn run(cli: &Cli) -> Result<Output, Error> {
                             "status": r.status,
                             "result_commit": render::opt_id(r.result_commit.as_ref()),
                             "error": error,
+                            "outcome": report.outcome,
+                            "conflicts": report.conflicts,
+                            "ahead": report.ahead,
                         }),
                         text,
                     ))
@@ -1303,6 +1412,83 @@ async fn run(cli: &Cli) -> Result<Output, Error> {
                 ),
             ))
         }
+        Command::Hook(cmd) => {
+            use tokio::io::AsyncReadExt;
+            let mut input = Vec::new();
+            if !matches!(cmd, HookCommand::Settings { .. }) {
+                // A hook input is small; a hook that cannot read it does nothing.
+                let _ = tokio::io::stdin().read_to_end(&mut input).await;
+            }
+            let raw = match cmd {
+                HookCommand::Tag => hook::tag(&input).unwrap_or_default(),
+                HookCommand::Record => {
+                    let recorded = async {
+                        let store = connect(cli.url.as_deref()).await?;
+                        store.ensure_ready().await?;
+                        let base = match cli.agent.as_deref().map(str::trim) {
+                            Some(agent) if !agent.is_empty() => agent.to_owned(),
+                            _ => store.whoami().await?,
+                        };
+                        hook::record(&store, &base, &input).await
+                    }
+                    .await;
+                    // Never in the agent's way: say it on stderr, and succeed.
+                    if let Err(e) = recorded {
+                        eprintln!("jennydb hook record: {}: {}", e.code, e.message);
+                    }
+                    Vec::new()
+                }
+                HookCommand::Settings { ssh, env } => {
+                    let settings = hook::settings(ssh.as_deref(), env);
+                    let mut bytes = serde_json::to_vec_pretty(&settings).unwrap_or_default();
+                    bytes.push(b'\n');
+                    bytes
+                }
+            };
+            Ok(Output {
+                raw: Some(raw),
+                ..Output::default()
+            })
+        }
+        Command::Status => {
+            let s = Session::open(cli).await?;
+            let main = s.store.get_ref("main").await?;
+            let stats = s.store.stats().await?;
+            let db_user = s.store.whoami().await?;
+            let (claims, claims_total) = s.store.leases(50).await?;
+            let mut claim_lines = String::new();
+            for l in &claims {
+                claim_lines.push_str(&format!(
+                    "\nclaim     {}  {}  until {}",
+                    l.key, l.holder, l.expires_at
+                ));
+            }
+            if claims_total as usize > claims.len() {
+                claim_lines.push_str(&format!("\n          ... {} claims in all", claims_total));
+            }
+            Ok(Output::new(
+                json!({
+                    "claims": claims
+                        .iter()
+                        .map(|l| json!({ "key": l.key, "holder": l.holder, "expires_at": l.expires_at }))
+                        .collect::<Vec<_>>(),
+                    "claims_total": claims_total,
+                    "agent": s.who.agent,
+                    "model": s.who.model,
+                    "db_user": db_user,
+                    "main_head": main.commit_id.to_hex(),
+                    "counts": { "nodes": stats.nodes, "commits": stats.commits, "branches": stats.refs },
+                }),
+                format!(
+                    "agent     {}\ndb user   {db_user}\nmain      {}\nnodes     {}\ncommits   {}\nbranches  {}{claim_lines}",
+                    s.who.agent,
+                    short(&main.commit_id),
+                    stats.nodes,
+                    stats.commits,
+                    stats.refs
+                ),
+            ))
+        }
         Command::Stats => {
             let s = Session::open(cli).await?;
             let st = s.store.stats().await?;
@@ -1320,7 +1506,9 @@ async fn run(cli: &Cli) -> Result<Output, Error> {
                     "refs": st.refs,
                 }),
                 format!(
-                    "dedup ratio   {ratio}\nproduced      {} bytes\nstored        {} bytes\n\
+                    "produced      {} bytes\nstored        {} bytes\n\
+                     produced/stored {ratio} (above 1: deduplication saves space; below 1: \
+                     small facts, where each object's overhead outweighs it)\n\
                      objects       {}\nnodes         {}\ncommits       {}\nbranches/tags {}",
                     st.produced_bytes, st.stored_bytes, st.objects, st.nodes, st.commits, st.refs
                 ),
@@ -1340,6 +1528,15 @@ where
     I: IntoIterator<Item = T>,
     T: Into<OsString> + Clone,
 {
+    // `jennydb --version` and `-V`, as every command line tool answers them: the same
+    // as `jennydb version`, which prints the format and schema versions too.
+    // Only where the command would go, so that a value such as `--text -V` is left alone.
+    let mut args: Vec<OsString> = args.into_iter().map(Into::into).collect();
+    if let Some(arg) = args.iter_mut().skip(1).find(|a| *a != "--json")
+        && (arg == "--version" || arg == "-V")
+    {
+        *arg = OsString::from("version");
+    }
     let cli = Cli::parse_from(args);
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -1390,7 +1587,8 @@ async fn finish(cli: &Cli) -> u8 {
     // write, not println: a closed pipe (`jennydb version | head -0`) must not panic.
     let mut stdout = std::io::stdout().lock();
     // `mcp` owns standard output while it runs; it never gets an envelope of its own.
-    if cli.json && !matches!(cli.command, Command::Mcp) {
+    // Nor do hooks: Claude Code reads their standard output.
+    if cli.json && !matches!(cli.command, Command::Mcp | Command::Hook(_)) {
         let _ = writeln!(stdout, "{envelope}");
     } else {
         if let Some(bytes) = raw {

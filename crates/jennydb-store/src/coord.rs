@@ -166,6 +166,29 @@ impl Store {
         Ok(row.as_ref().map(lease_from))
     }
 
+    /// The claims that have not expired, by key, at most `limit` of them, and how many
+    /// there are in all.
+    pub async fn leases(&self, limit: usize) -> Result<(Vec<Lease>, u64)> {
+        let client = self.client().await?;
+        let sql = format!(
+            "SELECT {LEASE_COLUMNS} FROM jennydb.leases WHERE expires_at >= clock_timestamp() \
+             ORDER BY key LIMIT $1"
+        );
+        let rows = client
+            .query(&sql, &[&(limit as i64)])
+            .await
+            .map_err(|e| from_pg(&e))?;
+        let total: i64 = client
+            .query_one(
+                "SELECT count(*) FROM jennydb.leases WHERE expires_at >= clock_timestamp()",
+                &[],
+            )
+            .await
+            .map_err(|e| from_pg(&e))?
+            .get(0);
+        Ok((rows.iter().map(lease_from).collect(), total.max(0) as u64))
+    }
+
     /// Releases `key` if `holder` holds it. Returns whether a lease was released;
     /// releasing a lease you do not hold does nothing.
     pub async fn release(&self, key: &str, holder: &str) -> Result<bool> {

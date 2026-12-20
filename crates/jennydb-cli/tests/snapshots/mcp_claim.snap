@@ -4,6 +4,7 @@ expression: value
 ---
 {
   "claimed": true,
-  "holder": "a17",
+  "holder": "a17#[claim]",
+  "claim_id": "[claim]",
   "expires_at": "[time]"
 }

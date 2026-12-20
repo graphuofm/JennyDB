@@ -3,7 +3,7 @@
   "name": "io.github.graphuofm/jennydb",
   "title": "JennyDB",
   "description": "Git-style versioned memory for AI agents in your Postgres: branches, merges, dedup, provenance.",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "repository": {
     "url": "https://github.com/graphuofm/JennyDB",
     "source": "github"
@@ -14,7 +14,7 @@
       "registryType": "pypi",
       "registryBaseUrl": "https://pypi.org",
       "identifier": "jennydb",
-      "version": "0.1.1",
+      "version": "0.1.2",
       "runtimeHint": "uvx",
       "transport": {
         "type": "stdio"

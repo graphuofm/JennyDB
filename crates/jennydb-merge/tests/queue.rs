@@ -4,7 +4,8 @@ use std::collections::BTreeSet;
 use std::time::Duration;
 
 use jennydb_merge::{
-    CommandGate, GateConfig, Policy, Rule, Worker, WorkerConfig, conflicts, enqueue, request_status,
+    CommandGate, GateConfig, Policy, Rule, Worker, WorkerConfig, conflicts, enqueue,
+    request_report, request_status,
 };
 use jennydb_store::core::{ErrorCode, NodeInput, ObjectId, prepare_node};
 use jennydb_store::testing::TestDb;
@@ -657,4 +658,63 @@ async fn an_agent_cannot_stall_merges_into_main() {
     assert!(visible(&w.admin, "main").await.contains(&fact));
     drop(held);
     db.drop().await;
+}
+
+/// Issue log #8 and #12: a request that is `done` says what it did. A path that
+/// conflicted kept the target's value, so the submitter's version did not get in;
+/// a request with nothing new did nothing. Neither may look like a plain success.
+#[tokio::test]
+async fn a_request_reports_what_it_did() {
+    let Some(w) = world().await else { return };
+    let path = [("paper/K3/status", true)];
+    branch_with_fact(&w.agent, "agents/a/k3", "main", "K3: round 1", &path).await;
+    branch_with_fact(&w.agent, "agents/b/k3", "main", "K3: round 2", &path).await;
+    let first = enqueue(&w.agent, "agents/a/k3", "main", None, "a")
+        .await
+        .unwrap();
+    let second = enqueue(&w.agent, "agents/b/k3", "main", None, "b")
+        .await
+        .unwrap();
+    let again = enqueue(&w.agent, "agents/a/k3", "main", None, "a")
+        .await
+        .unwrap();
+
+    // Waiting: how many go before it.
+    let waiting = request_report(&w.agent, second.id).await.unwrap();
+    assert_eq!(waiting.request.status, "queued");
+    assert_eq!(waiting.ahead, Some(1));
+    assert_eq!(waiting.outcome, None);
+    assert!(waiting.waited_seconds >= 0);
+
+    drain(&Worker::new(
+        w.merger.clone(),
+        quick(WorkerConfig::default()),
+    ))
+    .await;
+
+    let report = request_report(&w.agent, first.id).await.unwrap();
+    assert_eq!(report.request.status, "done");
+    assert_eq!(report.outcome, Some("fast_forward"));
+    assert!(report.conflicts.is_empty());
+    assert_eq!(report.ahead, None);
+
+    // Both changed the same path: done, but the path is a conflict and main kept
+    // round 1.
+    let report = request_report(&w.agent, second.id).await.unwrap();
+    assert_eq!(report.request.status, "done");
+    assert_eq!(report.outcome, Some("merged"));
+    assert_eq!(report.conflicts, ["paper/K3/status"]);
+    let open = conflicts(&w.agent, "main", "open").await.unwrap();
+    assert_eq!(open.len(), 1);
+
+    // Submitted again with nothing new: done, and nothing happened. Its result is the
+    // merge commit of the second request, whose conflicts are not its own.
+    let report = request_report(&w.agent, again.id).await.unwrap();
+    assert_eq!(report.request.status, "done");
+    assert_eq!(report.outcome, Some("already_merged"));
+    assert!(report.conflicts.is_empty());
+
+    let missing = request_report(&w.agent, 999_999).await.unwrap_err();
+    assert_eq!(missing.code, ErrorCode::InvalidArgument);
+    w.db.drop().await;
 }

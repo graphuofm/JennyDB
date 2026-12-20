@@ -8,5 +8,8 @@ expression: "ok(u, &[\"merge\", \"status\", &request_id])"
   "target": "main",
   "status": "done",
   "result_commit": "[id]",
-  "error": null
+  "error": null,
+  "outcome": "fast_forward",
+  "conflicts": [],
+  "ahead": null
 }

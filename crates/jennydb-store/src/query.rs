@@ -78,7 +78,28 @@ pub struct NodeFilter<'a> {
     pub kind: Option<&'a str>,
     /// A JSON object; a Node matches when its attrs contain it (`{"verified": true}`).
     pub where_attrs: Option<&'a str>,
+    /// Only Nodes that a path starting with this text points at, like `chunni/C5/`.
+    pub path_prefix: Option<&'a str>,
+    /// Leave out replaced versions: Nodes that a path pointed at in the history of the
+    /// ref, and that no path points at now. Nodes never named by a path stay.
+    pub exclude_replaced: bool,
 }
+
+/// The conditions of a [`NodeFilter`] on `n`, a row of `nodes_at($1)`, with the
+/// filter's values in parameters `$2` (kind), `$3` (attrs), `$4` (path prefix) and `$5`
+/// (leave out replaced versions).
+const NODE_FILTER: &str = "($2::text IS NULL OR n.kind = $2) \
+     AND ($3::text IS NULL OR n.attrs @> $3::text::jsonb) \
+     AND ($4::text IS NULL OR EXISTS (SELECT 1 FROM cur \
+          WHERE cur.node_id = n.id::bytea AND left(cur.path, length($4)) = $4)) \
+     AND (NOT $5::boolean \
+          OR EXISTS (SELECT 1 FROM cur WHERE cur.node_id = n.id::bytea) \
+          OR NOT EXISTS (SELECT 1 FROM jennydb.ancestors(jennydb.resolve($1)) a \
+                         JOIN jennydb.commit_paths cp ON cp.commit_id = a.id \
+                         WHERE cp.node_id = n.id))";
+
+/// The paths set at `$1`, for [`NODE_FILTER`].
+const CURRENT_PATHS: &str = "WITH cur AS (SELECT path, node_id FROM jennydb.paths_at($1))";
 
 fn ambiguous(what: &str, prefix: &str, candidates: &[ObjectId]) -> Error {
     let list: Vec<String> = candidates.iter().map(|c| c.to_hex()).collect();
@@ -310,13 +331,13 @@ impl Store {
             Some((t, id)) => (Some(*t), Some(id.as_bytes().as_slice())),
             None => (None, None),
         };
+        let path_prefix = Self::path_prefix(filter)?;
         let sql = format!(
-            "SELECT {NODE_COLUMNS} FROM jennydb.nodes_at($1) n \
-             WHERE ($2::text IS NULL OR n.kind = $2) \
-               AND ($3::text IS NULL OR n.attrs @> $3::text::jsonb) \
-               AND ($4::bigint IS NULL OR (n.created_at, n.id::bytea) \
-                    < ('epoch'::timestamptz + $4::bigint * interval '1 microsecond', $5::bytea)) \
-             ORDER BY n.created_at DESC, n.id::bytea DESC LIMIT $6"
+            "{CURRENT_PATHS} SELECT {NODE_COLUMNS} FROM jennydb.nodes_at($1) n \
+             WHERE {NODE_FILTER} \
+               AND ($6::bigint IS NULL OR (n.created_at, n.id::bytea) \
+                    < ('epoch'::timestamptz + $6::bigint * interval '1 microsecond', $7::bytea)) \
+             ORDER BY n.created_at DESC, n.id::bytea DESC LIMIT $8"
         );
         let rows = {
             let client = self.client().await?;
@@ -327,6 +348,8 @@ impl Store {
                         &head.to_hex(),
                         &filter.kind,
                         &filter.where_attrs,
+                        &path_prefix,
+                        &filter.exclude_replaced,
                         &after_time,
                         &after_id,
                         &(limit as i64 + 1),
@@ -349,6 +372,106 @@ impl Store {
             items: found.into_iter().map(|r| r.info).collect(),
             next_cursor,
         })
+    }
+
+    /// The path prefix of a filter, checked like a path: what a path can start with.
+    fn path_prefix(filter: &NodeFilter<'_>) -> Result<Option<String>> {
+        let Some(prefix) = filter.path_prefix.filter(|p| !p.is_empty()) else {
+            return Ok(None);
+        };
+        if prefix.chars().any(char::is_control) || prefix.len() > 1024 {
+            return Err(Error::invalid_argument(
+                "path_prefix",
+                "must be the beginning of a path, like \"chunni/C5/\"",
+            ));
+        }
+        Ok(Some(jennydb_core::text::nfc(prefix).into_owned()))
+    }
+
+    /// How many Nodes [`Store::nodes`] would list in all, over every page.
+    pub async fn count_nodes(&self, ref_or_id: &str, filter: &NodeFilter<'_>) -> Result<u64> {
+        let head = self.resolve_commit(ref_or_id).await?;
+        let path_prefix = Self::path_prefix(filter)?;
+        let sql = format!(
+            "{CURRENT_PATHS} SELECT count(*) FROM jennydb.nodes_at($1) n WHERE {NODE_FILTER}"
+        );
+        let client = self.client().await?;
+        let row = client
+            .query_one(
+                &sql,
+                &[
+                    &head.to_hex(),
+                    &filter.kind,
+                    &filter.where_attrs,
+                    &path_prefix,
+                    &filter.exclude_replaced,
+                ],
+            )
+            .await
+            .map_err(|e| from_pg(&e))?;
+        Ok(row.get::<_, i64>(0).max(0) as u64)
+    }
+
+    /// The paths set at a ref that point at one of `nodes`, as (path, node), by path.
+    pub async fn paths_of(
+        &self,
+        ref_or_id: &str,
+        nodes: &[ObjectId],
+    ) -> Result<Vec<(String, ObjectId)>> {
+        if nodes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let head = self.resolve_commit(ref_or_id).await?;
+        let keys: Vec<&[u8]> = nodes.iter().map(|id| id.as_bytes().as_slice()).collect();
+        let client = self.client().await?;
+        let rows = client
+            .query(
+                "SELECT path, node_id FROM jennydb.paths_at($1) \
+                 WHERE node_id = ANY($2::bytea[]) ORDER BY path",
+                &[&head.to_hex(), &keys],
+            )
+            .await
+            .map_err(|e| from_pg(&e))?;
+        rows.iter()
+            .map(|r| Ok((r.get(0), id_from(r.get(1))?)))
+            .collect()
+    }
+
+    /// Paths set at a ref that look like `path`, best first: the ones sharing the most
+    /// leading segments, then the ones ending the same way. For "nothing at this path"
+    /// errors, so that the next try is not a guess.
+    pub async fn similar_paths(
+        &self,
+        ref_or_id: &str,
+        path: &str,
+        max: usize,
+    ) -> Result<Vec<String>> {
+        let head = self.resolve_commit(ref_or_id).await?;
+        let client = self.client().await?;
+        let rows = client
+            .query("SELECT path FROM jennydb.paths_at($1)", &[&head.to_hex()])
+            .await
+            .map_err(|e| from_pg(&e))?;
+        let wanted: Vec<&str> = path.split('/').collect();
+        let lower = path.to_lowercase();
+        let mut scored: Vec<(usize, String)> = rows
+            .iter()
+            .filter_map(|r| {
+                let candidate: String = r.get(0);
+                let segments: Vec<&str> = candidate.split('/').collect();
+                let shared = wanted
+                    .iter()
+                    .zip(&segments)
+                    .take_while(|(a, b)| a == b)
+                    .count();
+                let same_end = wanted.last() == segments.last() && wanted.len() == segments.len();
+                let same_case = candidate.to_lowercase() == lower;
+                let score = shared * 4 + usize::from(same_end) * 2 + usize::from(same_case) * 8;
+                (score > 0).then_some((score, candidate))
+            })
+            .collect();
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        Ok(scored.into_iter().take(max).map(|(_, p)| p).collect())
     }
 
     /// One Node's metadata and preview. `NODE_NOT_FOUND` if there is no such Node.

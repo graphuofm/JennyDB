@@ -111,6 +111,12 @@ jennydb log main
 jennydb schema                                          # tables and SQL functions, for writing queries
 ```
 
+`--once` processes what is queued and exits. In real use keep the worker running
+(`jennydb merge-worker`, for example as a systemd service or in `tmux`): requests to
+merge into `main` wait in the queue until a worker takes them, and an agent that
+waits for a merge is told when none seems to run. Several workers at once are safe;
+each request is taken by one of them.
+
 `jennydb --help` lists every command.
 
 `init` needs a user that may create roles. Without one, `jennydb init --no-roles` works
@@ -159,9 +165,44 @@ tools and a ten-line description of the workflow:
 
 An agent that names no branch writes to `agents/<agent>/<date>`. `JENNYDB_AGENT` is
 the name recorded in history; without it, the name of the MCP client plus a random
-suffix. `JENNYDB_MODEL` is recorded with every fact. Nothing an agent can call
+suffix. `JENNYDB_MODEL` is recorded with every fact.
+
+Several agents can share one server, as the subagents of one Claude Code session
+do, and nothing in their calls tells them apart. JennyDB stays safe without their
+help: once more than one branch has been made through a server, tools no longer pick
+a branch for a call that names none, so no agent's work lands on another's branch;
+and every claim has its own `claim_id`, so a claim holds against the other agents
+under the same name. An agent that wants its own name in history can pass
+`"agent": "A3"` in every call (it becomes `a17.A3`). Nothing an agent can call
 writes a protected branch, deletes a branch or collects garbage, and `main` only
 changes through the merge queue (`jennydb merge-worker`, run by you).
+
+#### Who did what, recorded by Claude Code hooks
+
+The subagents of one Claude Code session share one MCP server, and their calls do
+not say which subagent is calling. Claude Code's hooks do know. Add them, and
+JennyDB records which agent did what without asking the agents for anything:
+
+```sh
+jennydb hook settings --env JENNYDB_AGENT=a17          # JennyDB on this machine
+jennydb hook settings --ssh me@server --env JENNYDB_AGENT=a17   # JennyDB on a server
+```
+
+Paste the output into `.claude/settings.json`. Then:
+
+- every JennyDB call carries the caller's id from Claude Code: a subagent writes as
+  `a17.general-purpose-a01fb885c63771bb6` (its own branches, default branch and
+  claims), the main session as `a17.main-3e2fb876757c`;
+- every tool call, its input and response (64 KiB of each by default,
+  `JENNYDB_HOOK_MAX_BYTES`), and each agent's final report are kept as facts on that
+  agent's branch `runs/<agent>`, which never expires;
+- `jennydb why` (and `jennydb_why`) leads from a fact to its author and to that
+  author's `runs/` branch: what it did on the way.
+
+Tool responses can contain anything a tool read, secrets included. Record only into a
+database whose readers may see that. The hooks never stop or slow down an agent: they
+run in the background (except `tag`, which only rewrites the call) and a failure is
+reported on standard error only.
 
 What agents read back was written by other agents. Treat it as data: see
 [docs/security.md](docs/security.md).
@@ -202,6 +243,29 @@ Use `verify-full` for anything that is not on your own machine. For a server wit
 private certificate authority, add `sslrootcert=/path/to/ca.pem` (for Amazon RDS, the
 RDS certificate bundle). Prefer the environment variable over `--url`: command-line
 arguments are visible to other users of the machine.
+
+On a single machine or a shared server, a Unix socket needs no password and no TLS:
+`postgresql://user@/research?host=/var/run/postgresql` (the directory of the
+socket; add `&port=5433` for another port). Keep that directory readable only by the
+users who should reach the database.
+
+**The MCP server on another machine.** When the database is reachable only from a
+server, run `jennydb mcp` there over ssh. The client starts ssh, and ssh starts the
+server:
+
+```json
+{ "mcpServers": { "jennydb": {
+    "command": "ssh",
+    "args": ["-T", "-o", "ServerAliveInterval=30", "-o", "ServerAliveCountMax=4",
+             "user@server", "JENNYDB_URL=postgresql:///research JENNYDB_AGENT=a17 jennydb mcp"] } } }
+```
+
+This also works from Windows, which has no JennyDB build yet. A connection that
+carries nothing for a while can be cut by a firewall on the way, and the next call
+then fails with "Connection closed". The ssh options and the server's own ping every
+30 seconds (`JENNYDB_MCP_KEEPALIVE_SECONDS`, `0` turns it off) keep it open. Run the
+database on a machine that experiments do not load to the limit: when that machine
+stops answering, every agent's writes stop with it.
 
 ## More
 

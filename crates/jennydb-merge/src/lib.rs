@@ -31,7 +31,10 @@ mod command_gate;
 mod queue;
 
 pub use command_gate::CommandGate;
-pub use queue::{GateConfig, MergeRequest, Worker, WorkerConfig, enqueue, request_status};
+pub use queue::{
+    GateConfig, MergeRequest, RequestReport, Worker, WorkerConfig, enqueue, request_report,
+    request_status,
+};
 
 pub type Result<T> = std::result::Result<T, Error>;
 

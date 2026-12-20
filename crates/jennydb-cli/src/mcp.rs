@@ -67,9 +67,42 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(300);
 /// The most entries `jennydb_why` returns.
 const MAX_TREE: usize = 200;
 const MAX_RETRACTS: usize = 1000;
-const DEFAULT_TTL_SECONDS: u32 = 600;
+/// Long enough for a subtask that takes a while; claim again with the id to extend.
+const DEFAULT_TTL_SECONDS: u32 = 3600;
 /// Days until a branch made here expires, unless the configuration says otherwise.
 const DEFAULT_BRANCH_TTL_DAYS: u32 = 7;
+/// How long `jennydb_merge` waits for a queued merge by default, and at most.
+const DEFAULT_MERGE_WAIT_SECONDS: u32 = 20;
+const MAX_MERGE_WAIT_SECONDS: u32 = 120;
+const MERGE_POLL: Duration = Duration::from_millis(250);
+/// A request queued this long with nothing done about it suggests no worker is running.
+const STALLED_QUEUE_SECONDS: i64 = 120;
+/// Request ids of the server's own pings, which keep a quiet connection open.
+const KEEPALIVE_PREFIX: &str = "jennydb-keepalive-";
+/// Seconds between pings unless `JENNYDB_MCP_KEEPALIVE_SECONDS` says otherwise.
+const DEFAULT_KEEPALIVE_SECONDS: u64 = 30;
+/// The most claims `jennydb_status` lists.
+const MAX_STATUS_CLAIMS: usize = 50;
+/// The most paths one `jennydb_read` reads.
+const MAX_READ_PATHS: usize = 50;
+/// The fields of a fact in `jennydb_query`, for its `fields` argument.
+const QUERY_FIELDS: [&str; 11] = [
+    "id",
+    "short_id",
+    "kind",
+    "content_type",
+    "size",
+    "attrs",
+    "derived_from",
+    "canonical_key",
+    "preview",
+    "created_at",
+    "paths",
+];
+/// The stored preview is this long.
+const MAX_PREVIEW_CHARS: usize = 500;
+/// Said when tools no longer pick a branch for a call that names none.
+const NO_DEFAULT_NOTE: &str = "More than one branch has been made through this connection, by you or by other agents sharing it, so tools called without a branch no longer pick one: name your branch in every call.";
 /// Previews in lists that can be long (`jennydb_diff`, `jennydb_why`).
 const SHORT_PREVIEW_CHARS: usize = 160;
 
@@ -81,13 +114,22 @@ const SHORT_PREVIEW_CHARS: usize = 160;
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-struct StatusArgs {}
+struct StatusArgs {
+    /// Optional: your own short name, like "A3", when several agents share this
+    /// connection (for example the subagents of one session). Then pass it in every
+    /// call: you get your own branch prefix and default branch, and history names you.
+    agent: Option<String>,
+}
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct BranchArgs {
+    /// Optional: your own short name, like "A3", when several agents share this
+    /// connection (for example the subagents of one session). Then pass it in every
+    /// call: you get your own branch prefix and default branch, and history names you.
+    agent: Option<String>,
     /// A short name for the piece of work, like "lemma-42". Your branch is then
-    /// agents/<you>/<task>. Defaults to today's date.
+    /// agents/<you>/<task>. Defaults to today's date in UTC, like "20261214".
     task: Option<String>,
     /// The full branch name to use instead of agents/<you>/<task>. Rarely needed.
     name: Option<String>,
@@ -98,6 +140,10 @@ struct BranchArgs {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct PutArgs {
+    /// Optional: your own short name, like "A3", when several agents share this
+    /// connection (for example the subagents of one session). Then pass it in every
+    /// call: you get your own branch prefix and default branch, and history names you.
+    agent: Option<String>,
     /// The branch to write to. Defaults to your default branch (see jennydb_branch).
     branch: Option<String>,
     /// The facts to save, at most 100 per call and 16 MiB in total.
@@ -126,8 +172,8 @@ struct PutNode {
     /// jennydb_query can filter on them.
     attrs: Option<Map<String, Value>>,
     /// The ids of the facts this one is based on, as returned by jennydb_query or by
-    /// an earlier jennydb_put (not facts from this same call). Full ids or prefixes of
-    /// at least 8 characters.
+    /// an earlier jennydb_put: full ids or prefixes of at least 8 characters. For a
+    /// fact earlier in this same call, use its position: "$0" for the first.
     derived_from: Option<Vec<String>>,
     /// A name for this fact on the branch, like "plan/current". Writing the same path
     /// again replaces what it points to; jennydb_read can read by path.
@@ -137,6 +183,10 @@ struct PutNode {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct RetractArgs {
+    /// Optional: your own short name, like "A3", when several agents share this
+    /// connection (for example the subagents of one session). Then pass it in every
+    /// call: you get your own branch prefix and default branch, and history names you.
+    agent: Option<String>,
     /// The branch to change. Defaults to your default branch (see jennydb_branch).
     branch: Option<String>,
     /// The ids of the facts to withdraw. Full ids or prefixes of at least 8 characters.
@@ -148,14 +198,31 @@ struct RetractArgs {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct QueryArgs {
-    /// The branch, tag or commit id to look at. Defaults to "main".
-    #[serde(rename = "ref")]
+    /// Your own short name, as in jennydb_put. Accepted here so that every call can
+    /// carry it; reading does not depend on it.
+    agent: Option<String>,
+    /// The branch, tag or commit id to look at. Defaults to "main". ("branch" is
+    /// accepted too.)
+    #[serde(rename = "ref", alias = "branch")]
     reference: Option<String>,
     /// Only facts of this kind, like "claim".
     kind: Option<String>,
     /// Only facts whose attrs contain these values, like {"topic": "lemma-42"}.
     #[serde(rename = "where")]
     where_attrs: Option<Map<String, Value>>,
+    /// Only facts that a path starting with this points at, like "chunni/C5/". Each
+    /// item lists its paths, so this also lists the paths under a prefix.
+    path_prefix: Option<String>,
+    /// Set to true to also list replaced versions: facts a path used to point at
+    /// before it was written again. By default only the current version is listed.
+    include_replaced: Option<bool>,
+    /// Return only these fields of each fact, like ["short_id", "paths", "attrs"], to
+    /// keep long lists small. Fields: id, short_id, kind, content_type, size, attrs,
+    /// derived_from, canonical_key, preview, created_at, paths.
+    fields: Option<Vec<String>>,
+    /// Cut each preview to this many characters (at most 500, the default; 0 for none).
+    #[schemars(range(min = 0, max = 500))]
+    preview_chars: Option<u32>,
     /// How many facts to return. Defaults to 20, at most 100.
     #[schemars(range(min = 1, max = 100))]
     limit: Option<u32>,
@@ -166,18 +233,26 @@ struct QueryArgs {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct ReadArgs {
+    /// Your own short name, as in jennydb_put. Accepted here so that every call can
+    /// carry it; reading does not depend on it.
+    agent: Option<String>,
     /// The id of the fact to read: a full id or a prefix of at least 8 characters.
     /// Give either node_id or path.
     node_id: Option<String>,
     /// With path: the branch, tag or commit id on which to look the path up. Defaults
-    /// to "main".
-    #[serde(rename = "ref")]
+    /// to "main". ("branch" is accepted too.)
+    #[serde(rename = "ref", alias = "branch")]
     reference: Option<String>,
     /// A named path like "plan/current", instead of node_id.
     path: Option<String>,
+    /// Several named paths to read in one call, at most 50, instead of path. Returns
+    /// items, one per path, each with its content or its error.
+    paths: Option<Vec<String>>,
     /// Return the whole content instead of the first max_chars characters.
     full: Option<bool>,
-    /// How many characters of content to return when full is not set. Defaults to 4000.
+    /// How many characters of content to return when full is not set. Defaults to
+    /// 4000. JSON content that fits comes back as JSON; JSON cut short comes back as
+    /// text, with truncated true.
     #[schemars(range(min = 1))]
     max_chars: Option<u32>,
 }
@@ -185,8 +260,12 @@ struct ReadArgs {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct LogArgs {
+    /// Your own short name, as in jennydb_put. Accepted here so that every call can
+    /// carry it; reading does not depend on it.
+    agent: Option<String>,
     /// The branch, tag or commit id whose history to show. Defaults to "main".
-    #[serde(rename = "ref")]
+    /// ("branch" is accepted too.)
+    #[serde(rename = "ref", alias = "branch")]
     reference: Option<String>,
     /// How many commits to return, newest first. Defaults to 20, at most 100.
     #[schemars(range(min = 1, max = 100))]
@@ -196,6 +275,9 @@ struct LogArgs {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct DiffArgs {
+    /// Your own short name, as in jennydb_put. Accepted here so that every call can
+    /// carry it; reading does not depend on it.
+    agent: Option<String>,
     /// The first branch, tag or commit id, like "main".
     a: String,
     /// The second branch, tag or commit id, like your own branch.
@@ -208,6 +290,9 @@ struct DiffArgs {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct WhyArgs {
+    /// Your own short name, as in jennydb_put. Accepted here so that every call can
+    /// carry it; reading does not depend on it.
+    agent: Option<String>,
     /// The id of the fact to explain: a full id or a prefix of at least 8 characters.
     node_id: String,
     /// How many levels of sources to follow. Defaults to 5, at most 50.
@@ -218,29 +303,55 @@ struct WhyArgs {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct MergeArgs {
+    /// Optional: your own short name, like "A3", when several agents share this
+    /// connection (for example the subagents of one session). Then pass it in every
+    /// call: you get your own branch prefix and default branch, and history names you.
+    agent: Option<String>,
     /// The branch to submit. Defaults to your default branch (see jennydb_branch).
+    /// ("branch" is accepted too.)
+    #[serde(alias = "branch")]
     source: Option<String>,
     /// The branch to merge into. Defaults to "main".
     into: Option<String>,
+    /// How long to wait for a queued merge to finish before answering, in seconds.
+    /// Defaults to 20, at most 120; 0 answers at once.
+    #[schemars(range(min = 0, max = 120))]
+    wait_seconds: Option<u32>,
 }
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct MergeStatusArgs {
+    /// Your own short name, as in jennydb_put. Accepted here so that every call can
+    /// carry it; reading does not depend on it.
+    agent: Option<String>,
     /// The request_id returned by jennydb_merge.
     request_id: i64,
+    /// How long to wait for the merge to finish before answering, in seconds. Defaults
+    /// to 0 (answer at once), at most 120.
+    #[schemars(range(min = 0, max = 120))]
+    wait_seconds: Option<u32>,
 }
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct ClaimArgs {
+    /// Optional: your own short name, like "A3", when several agents share this
+    /// connection (for example the subagents of one session). Then pass it in every
+    /// call: you get your own branch prefix and default branch, and history names you.
+    agent: Option<String>,
     /// A name for the task that every agent would use for it, like "lemma-42".
     key: String,
-    /// Seconds until the claim expires by itself. Defaults to 600. Claim again to extend.
+    /// Seconds until the claim expires by itself. Defaults to 3600 (one hour). To
+    /// extend your claim, claim again with its claim_id.
     #[schemars(range(min = 1))]
     ttl_seconds: Option<u32>,
     /// Set to true to give the claim back instead of taking it.
     release: Option<bool>,
+    /// The claim_id that jennydb_claim returned to you, to extend or release that
+    /// claim. Without it, a key that is already claimed is reported as held, even
+    /// under your own name.
+    claim_id: Option<String>,
 }
 
 // ---------------------------------------------------------------------------------------
@@ -384,12 +495,43 @@ struct Ready {
     config: Config,
 }
 
-/// The branch used when a tool is called without one.
+/// What a tool called without a branch uses, kept for each agent name.
+///
+/// One MCP server is often shared by several agents under one name (the subagents of a
+/// session: they share its process, and nothing in their calls tells them apart). So a
+/// default exists only while it is unambiguous: the one branch `jennydb_branch` has
+/// returned. Once it has returned a second, tools called without a branch refuse
+/// rather than guess, because the guess may be another agent's branch.
 #[derive(Default)]
-struct DefaultBranch {
-    name: Option<String>,
-    /// True once `jennydb_branch` has been called: from then on the default is fixed.
-    chosen: bool,
+struct Defaults {
+    /// The distinct branches `jennydb_branch` has returned, in order.
+    chosen: Vec<String>,
+    /// The branch named after the date, made for writes before any `jennydb_branch`.
+    dated: Option<String>,
+}
+
+impl Defaults {
+    /// The default branch, if there is one yet. `field` and `tool` say what to name
+    /// when there is none because there are several.
+    fn current(&self, field: &str, tool: &str) -> Result<Option<String>, Error> {
+        match self.chosen.as_slice() {
+            [] => Ok(self.dated.clone()),
+            [one] => Ok(Some(one.clone())),
+            _ => Err(several_branches(field, tool)),
+        }
+    }
+}
+
+fn several_branches(field: &str, tool: &str) -> Error {
+    Error::new(
+        ErrorCode::InvalidArgument,
+        format!(
+            "Invalid argument '{field}': more than one branch has been made through this connection, so {tool} does not pick one for you."
+        ),
+        format!(
+            "Field {field}: give the branch that jennydb_branch returned to you. Other agents may share this connection: do not use a branch you did not make."
+        ),
+    )
 }
 
 pub struct Server {
@@ -397,7 +539,9 @@ pub struct Server {
     ready: tokio::sync::OnceCell<Ready>,
     agent: OnceLock<String>,
     session: String,
-    default_branch: tokio::sync::Mutex<DefaultBranch>,
+    /// By agent name: agents sharing this connection (the `agent` argument) each have
+    /// their own.
+    default_branches: tokio::sync::Mutex<HashMap<String, Defaults>>,
 }
 
 fn random(digits: usize) -> String {
@@ -430,6 +574,44 @@ fn segment(text: &str) -> String {
         }
     }
     out.trim_matches('-').chars().take(64).collect()
+}
+
+/// The longest name a call can give itself with `agent`.
+const MAX_CALLER_CHARS: usize = 48;
+
+/// The name a call gives itself with `agent`, checked: `None` when it names no one but
+/// the connection's own agent. A name already in the form `<connection agent>.<name>`,
+/// as `jennydb_status` reports it, is taken as `<name>`. The name ends up in branch
+/// names as it is, so it is refused rather than rewritten: two names must not become
+/// one.
+fn caller(connection: &str, agent: Option<&str>) -> Result<Option<String>, Error> {
+    let Some(agent) = agent.map(str::trim).filter(|a| !a.is_empty()) else {
+        return Ok(None);
+    };
+    if agent == connection {
+        return Ok(None);
+    }
+    let own = agent
+        .strip_prefix(connection)
+        .and_then(|rest| rest.strip_prefix('.'))
+        .unwrap_or(agent);
+    let edge = |c: Option<char>| c.is_some_and(|c| c.is_ascii_alphanumeric());
+    let fits = own.len() <= MAX_CALLER_CHARS
+        && own
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        && edge(own.chars().next())
+        && edge(own.chars().last())
+        && !own.contains("..");
+    if !fits {
+        return Err(bad(
+            "agent",
+            format_args!(
+                "must be 1-{MAX_CALLER_CHARS} ASCII letters, digits, '.', '_' or '-', starting and ending with a letter or digit, like \"A3\" or \"chunni-C5\""
+            ),
+        ));
+    }
+    Ok(Some(own.to_owned()))
 }
 
 /// Today's date in UTC as YYYYMMDD.
@@ -502,7 +684,7 @@ impl Server {
             ready: tokio::sync::OnceCell::new(),
             agent: OnceLock::new(),
             session,
-            default_branch: tokio::sync::Mutex::new(DefaultBranch::default()),
+            default_branches: tokio::sync::Mutex::new(HashMap::new()),
         }
     }
 
@@ -519,10 +701,10 @@ impl Server {
             .await
     }
 
-    /// Who is writing: `JENNYDB_AGENT`, or the name of the MCP client with a random
-    /// suffix (SPEC section 2). Decided once.
-    fn identity(&self, client: Option<&str>) -> Identity {
-        let agent = self.agent.get_or_init(|| {
+    /// The name of this connection: `JENNYDB_AGENT`, or the name of the MCP client with
+    /// a random suffix (SPEC section 2). Decided once.
+    fn connection_agent(&self, client: Option<&str>) -> &str {
+        self.agent.get_or_init(|| {
             match self
                 .settings
                 .agent
@@ -538,12 +720,22 @@ impl Server {
                     format!("{name}-{}", random(6))
                 }
             }
-        });
-        Identity {
-            agent: agent.clone(),
+        })
+    }
+
+    /// Who is calling: the connection's agent, or, when the call names one of several
+    /// agents sharing the connection, `<connection agent>.<that name>` (SPEC A.8).
+    fn identity(&self, client: Option<&str>, agent: Option<&str>) -> Result<Identity, Error> {
+        let base = self.connection_agent(client);
+        let agent = match caller(base, agent)? {
+            Some(own) => format!("{base}.{own}"),
+            None => base.to_owned(),
+        };
+        Ok(Identity {
+            agent,
             model: self.settings.model.clone(),
             session: Some(self.session.clone()),
-        }
+        })
     }
 
     fn ttl_days(ready: &Ready) -> Option<u32> {
@@ -598,12 +790,18 @@ impl Server {
         Ok(format!("agents/{agent}/{task}"))
     }
 
-    /// The branch to use when a tool is called without one, created from main if this
-    /// is the first time it is needed.
-    async fn default_branch(&self, ready: &Ready, who: &Identity) -> Result<String, Error> {
-        let mut state = self.default_branch.lock().await;
-        if let Some(name) = &state.name {
-            return Ok(name.clone());
+    /// The branch for a write that names none: the default, or, before any branch was
+    /// chosen, one named after the date, created from main.
+    async fn default_branch(
+        &self,
+        ready: &Ready,
+        who: &Identity,
+        tool: &str,
+    ) -> Result<String, Error> {
+        let mut branches = self.default_branches.lock().await;
+        let state = branches.entry(who.agent.clone()).or_default();
+        if let Some(name) = state.current("branch", tool)? {
+            return Ok(name);
         }
         let name = Self::branch_name(who, None)?;
         let (branch, _) = ready
@@ -611,7 +809,7 @@ impl Server {
             .create_branch(&name, "main", Self::ttl_days(ready))
             .await
             .map_err(|e| Self::taken(e, &name))?;
-        state.name = Some(branch.name.clone());
+        state.dated = Some(branch.name.clone());
         Ok(branch.name)
     }
 
@@ -620,10 +818,11 @@ impl Server {
         ready: &Ready,
         who: &Identity,
         branch: Option<String>,
+        tool: &str,
     ) -> Result<String, Error> {
         match branch.filter(|b| !b.trim().is_empty()) {
             Some(branch) => Ok(branch),
-            None => self.default_branch(ready, who).await,
+            None => self.default_branch(ready, who, tool).await,
         }
     }
 
@@ -640,74 +839,95 @@ impl Server {
                 format_args!("there is no tool '{}'", shorten(tool, 64)),
             ));
         }
-        // Arguments first: a call that cannot work should say so even when the database
-        // is unreachable.
+        // Arguments first, the caller's name included: a call that cannot work should say
+        // so even when the database is unreachable.
+        let who = |agent: &Option<String>| self.identity(client, agent.as_deref());
         match tool {
             "jennydb_status" => {
                 let args = parse::<StatusArgs>(arguments)?;
-                self.status(args, client).await
+                let who = who(&args.agent)?;
+                self.status(args, &who).await
             }
             "jennydb_branch" => {
                 let args = parse::<BranchArgs>(arguments)?;
-                self.branch(args, client).await
+                let who = who(&args.agent)?;
+                self.branch(args, &who).await
             }
             "jennydb_put" => {
                 let args = parse::<PutArgs>(arguments)?;
-                self.put(args, client).await
+                let who = who(&args.agent)?;
+                self.put(args, &who).await
             }
             "jennydb_retract" => {
                 let args = parse::<RetractArgs>(arguments)?;
-                self.retract(args, client).await
+                let who = who(&args.agent)?;
+                self.retract(args, &who).await
             }
             "jennydb_query" => {
                 let args = parse::<QueryArgs>(arguments)?;
+                who(&args.agent)?;
                 self.query(args).await
             }
             "jennydb_read" => {
                 let args = parse::<ReadArgs>(arguments)?;
+                who(&args.agent)?;
                 self.read(args).await
             }
             "jennydb_log" => {
                 let args = parse::<LogArgs>(arguments)?;
+                who(&args.agent)?;
                 self.log(args).await
             }
             "jennydb_diff" => {
                 let args = parse::<DiffArgs>(arguments)?;
+                who(&args.agent)?;
                 self.diff(args).await
             }
             "jennydb_why" => {
                 let args = parse::<WhyArgs>(arguments)?;
+                who(&args.agent)?;
                 self.why(args).await
             }
             "jennydb_merge" => {
                 let args = parse::<MergeArgs>(arguments)?;
-                self.merge(args, client).await
+                let who = who(&args.agent)?;
+                self.merge(args, &who).await
             }
             "jennydb_merge_status" => {
                 let args = parse::<MergeStatusArgs>(arguments)?;
+                who(&args.agent)?;
                 self.merge_status(args).await
             }
             _ => {
                 let args = parse::<ClaimArgs>(arguments)?;
-                self.claim(args, client).await
+                let who = who(&args.agent)?;
+                self.claim(args, &who).await
             }
         }
     }
 
-    async fn status(&self, _args: StatusArgs, client: Option<&str>) -> Result<Value, Error> {
+    async fn status(&self, _args: StatusArgs, who: &Identity) -> Result<Value, Error> {
         let ready = self.ready().await?;
-        let who = self.identity(client);
         let main = ready.store.get_ref("main").await?;
         let stats = ready.store.stats().await?;
         let db_user = ready.store.whoami().await?;
         // Reported, not created: looking around should not leave a branch behind.
-        let default_branch = match self.default_branch.lock().await.name.clone() {
-            Some(name) => name,
-            None => Self::branch_name(&who, None)?,
+        let current = match self.default_branches.lock().await.get(&who.agent) {
+            Some(state) => state.current("branch", "jennydb_put"),
+            None => Ok(None),
         };
-        let prefix = format!("agents/{}/", Self::agent_segment(&who));
+        let default_branch = match current {
+            Ok(Some(name)) => json!(name),
+            Ok(None) => json!(Self::branch_name(who, None)?),
+            // Several branches: there is no default, and the note says what to do.
+            Err(_) => Value::Null,
+        };
+        let prefix = format!("agents/{}/", Self::agent_segment(who));
         let mine = ready.store.list_refs(Some(&prefix), 20, None).await?;
-        Ok(json!({
+        // Who holds what: with agents sharing one name, the holder's claim id tells
+        // the claims apart.
+        let (claims, claims_total) = ready.store.leases(MAX_STATUS_CLAIMS).await?;
+        let mut result = json!({
             "agent": who.agent,
             "model": who.model,
             "db_user": db_user,
@@ -715,12 +935,20 @@ impl Server {
             "your_branches": mine.items.iter().map(|r| r.name.clone()).collect::<Vec<_>>(),
             "main_head": main.commit_id.to_hex(),
             "counts": { "nodes": stats.nodes, "commits": stats.commits, "branches": stats.refs },
-        }))
+            "claims": claims
+                .iter()
+                .map(|l| json!({ "key": l.key, "holder": l.holder, "expires_at": l.expires_at }))
+                .collect::<Vec<_>>(),
+            "claims_total": claims_total,
+        });
+        if default_branch.is_null() {
+            result["note"] = json!(NO_DEFAULT_NOTE);
+        }
+        Ok(result)
     }
 
-    async fn branch(&self, args: BranchArgs, client: Option<&str>) -> Result<Value, Error> {
+    async fn branch(&self, args: BranchArgs, who: &Identity) -> Result<Value, Error> {
         let ready = self.ready().await?;
-        let who = self.identity(client);
         let (name, named) = match args
             .name
             .as_deref()
@@ -728,7 +956,7 @@ impl Server {
             .filter(|n| !n.is_empty())
         {
             Some(name) => (name.to_owned(), true),
-            None => (Self::branch_name(&who, args.task.as_deref())?, false),
+            None => (Self::branch_name(who, args.task.as_deref())?, false),
         };
         let from = args
             .from
@@ -750,30 +978,41 @@ impl Server {
                 "Omit name to get your own branch (jennydb_branch), then submit it with jennydb_merge.",
             ));
         }
-        // SPEC 9.4: the default branch is settled by the first call of this tool. Later
-        // calls can make more branches; those are used by naming them.
-        let mut state = self.default_branch.lock().await;
+        // SPEC A.8: the default is the one branch this tool has returned. A second one
+        // may be another agent's, made through the same connection: then there is none.
+        let mut branches = self.default_branches.lock().await;
+        let state = branches.entry(who.agent.clone()).or_default();
         let mut result = json!({
             "branch": branch.name,
             "head": branch.commit_id.to_hex(),
             "created": created,
         });
-        if !state.chosen {
+        if state.chosen.is_empty() {
             // Writes made before this call, without a branch, went to a branch named
             // after the date. Say so, or that work is easy to leave behind.
-            if let Some(earlier) = state.name.as_ref().filter(|n| **n != branch.name) {
+            if let Some(earlier) = state.dated.as_ref().filter(|n| **n != branch.name) {
                 result["note"] = Value::String(format!(
                     "Your earlier writes without a branch are on {earlier}. Submit that branch too: jennydb_merge with source \"{earlier}\"."
                 ));
             }
-            state.name = Some(branch.name.clone());
-            state.chosen = true;
         }
-        result["default_branch"] = json!(state.name);
+        if !state.chosen.contains(&branch.name) {
+            state.chosen.push(branch.name.clone());
+        }
+        match state.current("branch", "jennydb_put") {
+            Ok(default) => result["default_branch"] = json!(default),
+            Err(_) => {
+                result["default_branch"] = Value::Null;
+                result["note"] = Value::String(format!(
+                    "{NO_DEFAULT_NOTE} Yours is {name}: give branch \"{name}\" to jennydb_put and jennydb_retract, and source \"{name}\" to jennydb_merge.",
+                    name = branch.name,
+                ));
+            }
+        }
         Ok(result)
     }
 
-    async fn put(&self, args: PutArgs, client: Option<&str>) -> Result<Value, Error> {
+    async fn put(&self, args: PutArgs, who: &Identity) -> Result<Value, Error> {
         if args.nodes.is_empty() {
             return Err(bad("nodes", "must contain at least one fact"));
         }
@@ -806,19 +1045,41 @@ impl Server {
         }
 
         let ready = self.ready().await?;
-        let who = self.identity(client);
-        let branch = self.branch_or_default(ready, &who, args.branch).await?;
+        let branch = self
+            .branch_or_default(ready, who, args.branch, "jennydb_put")
+            .await?;
         // Before uploading anything: a commit that cannot succeed should not leave data
         // behind for the garbage collector.
         ready.store.check_committable(&branch).await?;
 
         let mut resolved: HashMap<String, ObjectId> = HashMap::new();
-        let mut prepared = Vec::with_capacity(args.nodes.len());
+        let mut prepared: Vec<jennydb_core::PreparedNode> = Vec::with_capacity(args.nodes.len());
         let mut paths: Vec<(String, Option<ObjectId>)> = Vec::new();
         for (index, (node, (content, content_type))) in args.nodes.iter().zip(&contents).enumerate()
         {
             let mut derived = Vec::new();
             for source in node.derived_from.iter().flatten() {
+                // "$0", "$1", ...: an earlier fact of this same call.
+                if let Some(at) = source.strip_prefix('$') {
+                    let earlier = at
+                        .parse::<usize>()
+                        .ok()
+                        .and_then(|n| (n < index).then(|| prepared.get(n)).flatten());
+                    let Some(earlier) = earlier else {
+                        return Err(at_node(
+                            index,
+                            bad(
+                                "derived_from",
+                                format_args!(
+                                    "'{}' must name an earlier fact of this call by its position, like \"$0\" for the first",
+                                    shorten(source, 20)
+                                ),
+                            ),
+                        ));
+                    };
+                    derived.push(earlier.id);
+                    continue;
+                }
                 let id = match resolved.get(source) {
                     Some(id) => *id,
                     None => {
@@ -858,7 +1119,7 @@ impl Server {
         let commit = ready
             .store
             .commit(
-                &who,
+                who,
                 &CommitRequest {
                     branch: &branch,
                     adds: &adds,
@@ -882,7 +1143,7 @@ impl Server {
         Ok(json!({ "commit": commit.id.to_hex(), "branch": branch, "nodes": nodes }))
     }
 
-    async fn retract(&self, args: RetractArgs, client: Option<&str>) -> Result<Value, Error> {
+    async fn retract(&self, args: RetractArgs, who: &Identity) -> Result<Value, Error> {
         if args.node_ids.is_empty() {
             return Err(bad("node_ids", "must contain at least one id"));
         }
@@ -893,8 +1154,9 @@ impl Server {
             ));
         }
         let ready = self.ready().await?;
-        let who = self.identity(client);
-        let branch = self.branch_or_default(ready, &who, args.branch).await?;
+        let branch = self
+            .branch_or_default(ready, who, args.branch, "jennydb_retract")
+            .await?;
         ready.store.check_committable(&branch).await?;
         let mut retracts = Vec::with_capacity(args.node_ids.len());
         for id in &args.node_ids {
@@ -906,7 +1168,7 @@ impl Server {
         let commit = ready
             .store
             .commit(
-                &who,
+                who,
                 &CommitRequest {
                     branch: &branch,
                     retracts: &retracts,
@@ -923,6 +1185,26 @@ impl Server {
     }
 
     async fn query(&self, args: QueryArgs) -> Result<Value, Error> {
+        // Arguments first.
+        let fields = match &args.fields {
+            None => None,
+            Some(fields) => {
+                if let Some(unknown) = fields.iter().find(|f| !QUERY_FIELDS.contains(&f.as_str())) {
+                    return Err(bad(
+                        "fields",
+                        format_args!(
+                            "'{}' is not a field; choose from {}",
+                            shorten(unknown, 40),
+                            QUERY_FIELDS.join(", ")
+                        ),
+                    ));
+                }
+                Some(fields.clone())
+            }
+        };
+        let preview_chars = args
+            .preview_chars
+            .map_or(MAX_PREVIEW_CHARS, |n| (n as usize).min(MAX_PREVIEW_CHARS));
         let ready = self.ready().await?;
         let reference = args.reference.as_deref().unwrap_or("main");
         let where_attrs = args
@@ -932,51 +1214,137 @@ impl Server {
         let filter = NodeFilter {
             kind: args.kind.as_deref().filter(|k| !k.is_empty()),
             where_attrs: where_attrs.as_deref(),
+            path_prefix: args.path_prefix.as_deref().filter(|p| !p.is_empty()),
+            exclude_replaced: !args.include_replaced.unwrap_or(false),
         };
         let limit = args.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
         let page = ready
             .store
             .nodes(reference, &filter, limit as usize, args.cursor.as_deref())
             .await?;
+        let total = ready.store.count_nodes(reference, &filter).await?;
+        let ids: Vec<ObjectId> = page.items.iter().map(|n| n.id).collect();
+        let mut paths: HashMap<ObjectId, Vec<String>> = HashMap::new();
+        for (path, id) in ready.store.paths_of(reference, &ids).await? {
+            paths.entry(id).or_default().push(path);
+        }
+        let items: Vec<Value> = page
+            .items
+            .iter()
+            .map(|n| {
+                let mut item = render::node(n);
+                item["paths"] = json!(paths.get(&n.id).cloned().unwrap_or_default());
+                if let Some(preview) = &n.preview {
+                    item["preview"] = if preview_chars == 0 {
+                        Value::Null
+                    } else {
+                        json!(shorten(preview, preview_chars))
+                    };
+                }
+                if let (Some(fields), Value::Object(object)) = (&fields, &mut item) {
+                    object.retain(|key, _| fields.iter().any(|f| f == key));
+                }
+                item
+            })
+            .collect();
         Ok(json!({
-            "items": page.items.iter().map(render::node).collect::<Vec<_>>(),
+            "items": items,
             "next_cursor": page.next_cursor,
+            "total": total,
         }))
     }
 
     async fn read(&self, args: ReadArgs) -> Result<Value, Error> {
         let node_id = args.node_id.as_deref().filter(|s| !s.trim().is_empty());
         let path = args.path.as_deref().filter(|s| !s.trim().is_empty());
-        let ready = self.ready().await?;
-        let id = match (node_id, path) {
-            (Some(_), Some(_)) => {
-                return Err(bad("node_id", "give either node_id or path, not both"));
-            }
-            (None, None) => {
-                return Err(bad(
-                    "node_id",
-                    "give node_id, or path (with ref) to read by name",
-                ));
-            }
-            (Some(id), None) => ready.store.resolve_node(id).await?,
-            (None, Some(path)) => {
-                let reference = args.reference.as_deref().unwrap_or("main");
-                ready.store.path(reference, path).await?.ok_or_else(|| {
-                    Error::new(
-                        ErrorCode::NodeNotFound,
-                        format!(
-                            "Nothing is stored at path '{}' on '{}'.",
-                            shorten(path, 80),
-                            shorten(reference, 80)
-                        ),
-                        "Check the path and the ref, or find the fact with jennydb_query.",
-                    )
-                })?
-            }
-        };
-        let info = ready.store.node_info(&id).await?;
+        let paths = args.paths.as_deref().filter(|p| !p.is_empty());
+        let given = [node_id.is_some(), path.is_some(), paths.is_some()];
+        if given.iter().filter(|g| **g).count() > 1 {
+            return Err(bad(
+                "node_id",
+                "give one of node_id, path and paths, not more",
+            ));
+        }
+        if given == [false; 3] {
+            return Err(bad(
+                "node_id",
+                "give node_id, or path (with ref) to read by name, or paths to read several",
+            ));
+        }
+        if paths.is_some_and(|p| p.len() > MAX_READ_PATHS) {
+            return Err(bad(
+                "paths",
+                format_args!("at most {MAX_READ_PATHS} paths in one call"),
+            ));
+        }
         let full = args.full.unwrap_or(false);
         let max_chars = args.max_chars.unwrap_or(DEFAULT_READ_CHARS).max(1) as usize;
+        let ready = self.ready().await?;
+        let reference = args.reference.as_deref().unwrap_or("main");
+        if let Some(paths) = paths {
+            let mut items = Vec::with_capacity(paths.len());
+            let mut budget = MAX_READ_BYTES;
+            for path in paths {
+                let read = match Self::at_path(ready, reference, path).await {
+                    Ok(id) => Self::read_one(ready, &id, full, max_chars, &mut budget).await,
+                    Err(e) => Err(e),
+                };
+                let mut item = read.unwrap_or_else(|e| json!({ "error": crate::error_json(&e) }));
+                item["path"] = json!(path);
+                items.push(item);
+            }
+            return Ok(json!({ "items": items }));
+        }
+        let id = match (node_id, path) {
+            (Some(id), _) => ready.store.resolve_node(id).await?,
+            (None, Some(path)) => Self::at_path(ready, reference, path).await?,
+            (None, None) => unreachable!("checked above"),
+        };
+        let mut budget = MAX_READ_BYTES;
+        Self::read_one(ready, &id, full, max_chars, &mut budget).await
+    }
+
+    /// The fact a path points at, or `NODE_NOT_FOUND` naming the paths that look close.
+    async fn at_path(ready: &Ready, reference: &str, path: &str) -> Result<ObjectId, Error> {
+        if let Some(id) = ready.store.path(reference, path).await? {
+            return Ok(id);
+        }
+        let near = ready.store.similar_paths(reference, path, 5).await?;
+        let hint = if near.is_empty() {
+            format!(
+                "Check the path and the ref. jennydb_query with path_prefix lists the paths on {}.",
+                shorten(reference, 80)
+            )
+        } else {
+            format!(
+                "Paths on {} that look close: {}. jennydb_query with path_prefix lists the others.",
+                shorten(reference, 80),
+                near.iter()
+                    .map(|p| shorten(p, 120))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        };
+        Err(Error::new(
+            ErrorCode::NodeNotFound,
+            format!(
+                "Nothing is stored at path '{}' on '{}'.",
+                shorten(path, 80),
+                shorten(reference, 80)
+            ),
+            hint,
+        ))
+    }
+
+    /// One fact with its content, within `budget` bytes of content for the whole call.
+    async fn read_one(
+        ready: &Ready,
+        id: &ObjectId,
+        full: bool,
+        max_chars: usize,
+        budget: &mut u64,
+    ) -> Result<Value, Error> {
+        let info = ready.store.node_info(id).await?;
         // The preview is the beginning of the content; it would only repeat it.
         let mut node = render::node(&info);
         if let Some(object) = node.as_object_mut() {
@@ -984,10 +1352,10 @@ impl Server {
         }
 
         let size = info.size.unwrap_or(0);
-        if size > MAX_READ_BYTES {
+        if size > *budget {
             if full {
                 return Err(too_large(format_args!(
-                    "The content of {} is {size} bytes, more than jennydb_read returns ({MAX_READ_BYTES})",
+                    "The content of {} is {size} bytes, more than jennydb_read returns ({MAX_READ_BYTES} in one call)",
                     id.short()
                 ))
                 .with_hint(format!(
@@ -1004,14 +1372,33 @@ impl Server {
                 "truncated": true,
             }));
         }
-        let Some(bytes) = ready.store.read_node_content(&id, MAX_READ_BYTES).await? else {
+        *budget -= size;
+        let Some(bytes) = ready.store.read_node_content(id, MAX_READ_BYTES).await? else {
             return Ok(json!({ "node": node, "content": null, "truncated": false }));
         };
+        let json_type =
+            info.content_type == "application/json" || info.content_type.ends_with("+json");
+        let mut note = None;
         let (content, truncated) = match std::str::from_utf8(&bytes) {
-            Ok(text) if full => (Value::String(text.to_owned()), false),
             Ok(text) => {
-                let truncated = text.chars().nth(max_chars).is_some();
-                (Value::String(shorten_exact(text, max_chars)), truncated)
+                let truncated = !full && text.chars().nth(max_chars).is_some();
+                let parsed = (json_type && !truncated)
+                    .then(|| serde_json::from_str::<Value>(text).ok())
+                    .flatten();
+                match parsed {
+                    // JSON comes back as it went in: an object or an array, not text.
+                    Some(value) => (value, false),
+                    None if truncated => {
+                        if json_type {
+                            note = Some(format!(
+                                "This JSON is cut at {max_chars} of its {} characters and does not parse. Read it with full: true.",
+                                text.chars().count()
+                            ));
+                        }
+                        (Value::String(shorten_exact(text, max_chars)), true)
+                    }
+                    None => (Value::String(text.to_owned()), false),
+                }
             }
             Err(_) if full => (render::content(&bytes), false),
             Err(_) => {
@@ -1023,7 +1410,11 @@ impl Server {
                 (json!({ "base64": encoded }), keep < bytes.len())
             }
         };
-        Ok(json!({ "node": node, "content": content, "truncated": truncated }))
+        let mut result = json!({ "node": node, "content": content, "truncated": truncated });
+        if let Some(note) = note {
+            result["note"] = json!(note);
+        }
+        Ok(result)
     }
 
     async fn log(&self, args: LogArgs) -> Result<Value, Error> {
@@ -1091,6 +1482,15 @@ impl Server {
         let tree = &tree[..tree.len().min(MAX_TREE)];
         let ids: Vec<ObjectId> = tree.iter().map(|(n, _)| n.id).collect();
         let attestations = ready.store.attestations(&ids).await?;
+        // SPEC A.14: what each author did on the way, when the hooks recorded it.
+        let runs = crate::hook::run_branches(
+            &ready.store,
+            &attestations
+                .iter()
+                .map(|a| a.agent.clone())
+                .collect::<Vec<_>>(),
+        )
+        .await;
         let items: Vec<Value> = tree
             .iter()
             .map(|(info, level)| {
@@ -1104,7 +1504,13 @@ impl Server {
                     "attestations": attestations
                         .iter()
                         .filter(|a| a.node_id == info.id)
-                        .map(render::attestation)
+                        .map(|a| {
+                            let mut value = render::attestation(a);
+                            if let Some(run) = runs.get(&a.agent) {
+                                value["run"] = json!(run);
+                            }
+                            value
+                        })
                         .collect::<Vec<_>>(),
                 })
             })
@@ -1112,18 +1518,15 @@ impl Server {
         Ok(json!({ "tree": items, "truncated": truncated }))
     }
 
-    async fn merge(&self, args: MergeArgs, client: Option<&str>) -> Result<Value, Error> {
+    async fn merge(&self, args: MergeArgs, who: &Identity) -> Result<Value, Error> {
         let ready = self.ready().await?;
-        let who = self.identity(client);
         let source = match args.source.filter(|s| !s.trim().is_empty()) {
             Some(source) => source,
-            None => self
-                .default_branch
-                .lock()
-                .await
-                .name
-                .clone()
-                .ok_or_else(|| {
+            None => match self.default_branches.lock().await.get(&who.agent) {
+                Some(state) => state.current("source", "jennydb_merge")?,
+                None => None,
+            }
+            .ok_or_else(|| {
                     bad(
                         "source",
                         "you have no branch yet; get one with jennydb_branch and save your work with jennydb_put first",
@@ -1141,13 +1544,8 @@ impl Server {
             // The merge worker does it, with its own policy and gates.
             let request =
                 jennydb_merge::enqueue(&ready.store, &source, into, None, &who.agent).await?;
-            return Ok(json!({
-                "request_id": request.id,
-                "status": request.status,
-                "result_commit": render::opt_id(request.result_commit.as_ref()),
-                "source": request.source,
-                "into": request.target,
-            }));
+            let wait = args.wait_seconds.unwrap_or(DEFAULT_MERGE_WAIT_SECONDS);
+            return Self::await_request(ready, request.id, wait).await;
         }
         // SPEC-GAP: a target that is not protected has no review queue to wait in, so it
         // is merged here and now, which the database allows only for the branch's owner.
@@ -1171,43 +1569,74 @@ impl Server {
             &who.agent,
         )
         .await?;
+        let outcome = match result.outcome {
+            Outcome::AlreadyMerged => "already_merged",
+            Outcome::FastForward => "fast_forward",
+            Outcome::Merged => "merged",
+        };
         Ok(json!({
             "request_id": null,
             "status": "done",
             "result_commit": result.head.to_hex(),
             "source": source,
             "into": into,
-            "outcome": match result.outcome {
-                Outcome::AlreadyMerged => "already_merged",
-                Outcome::FastForward => "fast_forward",
-                Outcome::Merged => "merged",
-            },
+            "outcome": outcome,
             "conflicts": result.conflicts,
+            "note": merge_note(outcome, &result.conflicts, &source, into),
         }))
     }
 
     async fn merge_status(&self, args: MergeStatusArgs) -> Result<Value, Error> {
         let ready = self.ready().await?;
-        let r = jennydb_merge::request_status(&ready.store, args.request_id).await?;
-        let error = r
-            .error_code
-            .as_ref()
-            .map(|code| json!({ "code": code, "hint": r.error_detail }));
-        Ok(json!({
-            "request_id": r.id,
-            "status": r.status,
-            "result_commit": render::opt_id(r.result_commit.as_ref()),
-            "error": error,
-            "source": r.source,
-            "into": r.target,
-        }))
+        Self::await_request(ready, args.request_id, args.wait_seconds.unwrap_or(0)).await
     }
 
-    async fn claim(&self, args: ClaimArgs, client: Option<&str>) -> Result<Value, Error> {
+    /// Waits up to `wait` seconds for a merge request to finish, then reports it.
+    async fn await_request(ready: &Ready, id: i64, wait: u32) -> Result<Value, Error> {
+        let deadline = tokio::time::Instant::now()
+            + Duration::from_secs(u64::from(wait.min(MAX_MERGE_WAIT_SECONDS)));
+        loop {
+            let report = jennydb_merge::request_report(&ready.store, id).await?;
+            let finished = matches!(report.request.status.as_str(), "done" | "failed");
+            if finished || tokio::time::Instant::now() >= deadline {
+                return Ok(merge_report(&report));
+            }
+            tokio::time::sleep(MERGE_POLL).await;
+        }
+    }
+
+    /// SPEC A.8: every claim gets its own id, and the holder is `<agent>#<id>`. Agents
+    /// sharing one server share one name, so the name alone cannot tell a sibling from
+    /// the agent extending its own claim: only the id can.
+    async fn claim(&self, args: ClaimArgs, who: &Identity) -> Result<Value, Error> {
+        let claim_id = match args.claim_id.as_deref().map(str::trim) {
+            None | Some("") => None,
+            Some(id) if id.len() <= 32 && id.chars().all(|c| c.is_ascii_alphanumeric()) => {
+                Some(id.to_owned())
+            }
+            Some(_) => {
+                return Err(bad(
+                    "claim_id",
+                    "must be the claim_id that jennydb_claim returned, like \"3f9a2c1b\"",
+                ));
+            }
+        };
         let ready = self.ready().await?;
-        let who = self.identity(client);
         if args.release.unwrap_or(false) {
-            let released = ready.store.release(&args.key, &who.agent).await?;
+            let holder = match &claim_id {
+                Some(id) => Some(format!("{}#{id}", who.agent)),
+                // Without the id: the claim under this name, if that is who holds it.
+                None => ready
+                    .store
+                    .lease(&args.key)
+                    .await?
+                    .map(|lease| lease.holder)
+                    .filter(|holder| holder_agent(holder) == who.agent),
+            };
+            let released = match holder {
+                Some(holder) => ready.store.release(&args.key, &holder).await?,
+                None => false,
+            };
             return Ok(json!({
                 "claimed": false,
                 "released": released,
@@ -1216,23 +1645,101 @@ impl Server {
             }));
         }
         let ttl = args.ttl_seconds.unwrap_or(DEFAULT_TTL_SECONDS);
-        if let Some(lease) = ready.store.claim(&args.key, &who.agent, ttl).await? {
+        let id = claim_id.unwrap_or_else(|| random(8));
+        let holder = format!("{}#{id}", who.agent);
+        if let Some(lease) = ready.store.claim(&args.key, &holder, ttl).await? {
             return Ok(json!({
                 "claimed": true,
                 "holder": lease.holder,
+                "claim_id": id,
                 "expires_at": lease.expires_at,
             }));
         }
         // Held by someone else. That is an answer, not a failure: the agent asked
         // whether the task is free.
         let held = ready.store.lease(&args.key).await?;
+        let mine = held
+            .as_ref()
+            .is_some_and(|l| holder_agent(&l.holder) == who.agent);
+        let note = if mine {
+            "Already claimed under your name by another call, probably another agent sharing this connection. Pick another task. To extend a claim you made yourself, pass its claim_id."
+        } else {
+            "Another agent holds this task. Pick another task, or check back later."
+        };
         Ok(json!({
             "claimed": false,
             "holder": held.as_ref().map(|l| l.holder.clone()),
             "expires_at": held.as_ref().map(|l| l.expires_at.clone()),
-            "note": "Another agent holds this task. Pick another task, or check back later.",
+            "note": note,
         }))
     }
+}
+
+/// The agent part of a claim's holder, `<agent>#<claim id>`. Claims made before claim
+/// ids, and by the command line or the SDK, are held by the bare name.
+fn holder_agent(holder: &str) -> &str {
+    holder.rsplit_once('#').map_or(holder, |(agent, _)| agent)
+}
+
+/// A merge request as a tool reports it, with a note on anything the agent must act on.
+fn merge_report(report: &jennydb_merge::RequestReport) -> Value {
+    let r = &report.request;
+    let error = r
+        .error_code
+        .as_ref()
+        .map(|code| json!({ "code": code, "hint": r.error_detail }));
+    let mut value = json!({
+        "request_id": r.id,
+        "status": r.status,
+        "result_commit": render::opt_id(r.result_commit.as_ref()),
+        "error": error,
+        "source": r.source,
+        "into": r.target,
+    });
+    match r.status.as_str() {
+        "done" => {
+            let outcome = report.outcome.unwrap_or("merged");
+            value["outcome"] = json!(outcome);
+            value["conflicts"] = json!(report.conflicts);
+            value["note"] = json!(merge_note(outcome, &report.conflicts, &r.source, &r.target));
+        }
+        "queued" | "running" => {
+            value["ahead"] = json!(report.ahead);
+            let mut note = format!(
+                "Not finished yet. Check again with jennydb_merge_status, request_id {}, wait_seconds 60.",
+                r.id
+            );
+            if r.status == "queued" && report.waited_seconds >= STALLED_QUEUE_SECONDS {
+                note.push_str(&format!(
+                    " It has been queued for {} seconds: the merge worker may not be running. Tell whoever runs JennyDB to start `jennydb merge-worker`.",
+                    report.waited_seconds
+                ));
+            }
+            value["note"] = json!(note);
+        }
+        _ => {}
+    }
+    value
+}
+
+/// What an agent must know about a finished merge: whether all of its work got in.
+fn merge_note(outcome: &str, conflicts: &[String], source: &str, into: &str) -> Option<String> {
+    if !conflicts.is_empty() {
+        let shown: Vec<&str> = conflicts.iter().take(20).map(String::as_str).collect();
+        let more = conflicts.len().saturating_sub(shown.len());
+        let more = if more > 0 {
+            format!(" and {more} more")
+        } else {
+            String::new()
+        };
+        return Some(format!(
+            "Not all of your work reached {into}. {} path(s) conflicted with changes already there, and {into} kept its own version: {}{more}. Your version is still on {source}. Tell whoever runs JennyDB: they settle conflicts with `jennydb conflicts` and `jennydb resolve`.",
+            conflicts.len(),
+            shown.join(", "),
+        ));
+    }
+    (outcome == "already_merged")
+        .then(|| format!("Nothing to merge: everything on {source} was already in {into}."))
 }
 
 /// The first `chars` characters of `text`, with nothing added.
@@ -1285,10 +1792,13 @@ impl ServerHandler for Server {
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
+        // The client's name: from initialize, or, in the 2026-07-28 protocol, which has
+        // no initialize, from each request's _meta.
         let client = context
             .peer
             .peer_info()
-            .map(|info| info.client_info.name.clone());
+            .map(|info| info.client_info.name.clone())
+            .or_else(|| context.meta.client_info().map(|info| info.name));
         let call = self.call(
             &request.name,
             request.arguments.unwrap_or_default(),
@@ -1469,6 +1979,12 @@ fn inspect(line: &[u8], oversized: bool) -> Verdict {
             };
         }
     };
+    // The client's answer to one of our own pings: nothing for the library.
+    if field(&parsed, "method").is_none()
+        && matches!(field(&parsed, "id"), Some(Json::String(id)) if id.starts_with(KEEPALIVE_PREFIX))
+    {
+        return Verdict::Reply(Vec::new());
+    }
     if field(&parsed, "method") != Some(&Json::String("tools/call".to_owned())) {
         return Verdict::Forward;
     }
@@ -1549,6 +2065,35 @@ pub async fn serve(settings: Settings) -> Result<(), Error> {
             }
         }
     });
+    // A connection that carries nothing for a while can be dropped on the way, for
+    // example by a firewall between an MCP client and `ssh host jennydb mcp`; the next
+    // call then fails with "Connection closed". A ping now and then keeps it open
+    // (MCP allows either side to ping; the client must answer, and the answer is
+    // dropped by the filter below).
+    let every = std::env::var("JENNYDB_MCP_KEEPALIVE_SECONDS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_KEEPALIVE_SECONDS);
+    let pinger = {
+        let lines = lines.clone();
+        tokio::spawn(async move {
+            if every == 0 {
+                return;
+            }
+            let mut tick = tokio::time::interval(Duration::from_secs(every));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            tick.tick().await;
+            for n in 1u64.. {
+                tick.tick().await;
+                let ping = format!(
+                    "{{\"jsonrpc\":\"2.0\",\"id\":\"{KEEPALIVE_PREFIX}{n}\",\"method\":\"ping\"}}\n"
+                );
+                if lines.send(ping.into_bytes()).await.is_err() {
+                    break;
+                }
+            }
+        })
+    };
     let answers = lines.clone();
     let forward = tokio::spawn(async move {
         let mut reader = BufReader::new(from_library);
@@ -1600,6 +2145,7 @@ pub async fn serve(settings: Settings) -> Result<(), Error> {
     .await;
     // The library is done and has dropped its end: let what it wrote reach the client.
     filter.abort();
+    pinger.abort();
     let _ = forward.await;
     let _ = writer.await;
     served
@@ -1687,12 +2233,12 @@ mod tests {
             model: None,
             config: None,
         });
-        let agent = server.identity(Some("Claude Code")).agent;
+        let agent = server.identity(Some("Claude Code"), None).unwrap().agent;
         let (name, suffix) = agent.rsplit_once('-').unwrap();
         assert_eq!(name, "claude-code");
         assert_eq!(suffix.len(), 6);
         // Decided once.
-        assert_eq!(server.identity(Some("other")).agent, agent);
+        assert_eq!(server.identity(Some("other"), None).unwrap().agent, agent);
 
         let named = Server::new(Settings {
             url: None,
@@ -1700,7 +2246,57 @@ mod tests {
             model: None,
             config: None,
         });
-        assert_eq!(named.identity(Some("Claude Code")).agent, "a17");
+        assert_eq!(
+            named.identity(Some("Claude Code"), None).unwrap().agent,
+            "a17"
+        );
+        // Agents sharing the connection name themselves in each call.
+        let own = |agent: &str| named.identity(None, Some(agent)).map(|who| who.agent);
+        assert_eq!(own("A3").unwrap(), "a17.A3");
+        assert_eq!(own(" chunni-C5 ").unwrap(), "a17.chunni-C5");
+        assert_eq!(
+            own("a17.A3").unwrap(),
+            "a17.A3",
+            "as jennydb_status reports it"
+        );
+        assert_eq!(own("a17").unwrap(), "a17");
+        assert_eq!(own("").unwrap(), "a17");
+        assert_eq!(own("v1.2_x").unwrap(), "a17.v1.2_x");
+    }
+
+    #[test]
+    fn names_agents_give_themselves() {
+        assert_eq!(caller("dagj", None).unwrap(), None);
+        assert_eq!(caller("dagj", Some("  ")).unwrap(), None);
+        assert_eq!(caller("dagj", Some("A3")).unwrap().as_deref(), Some("A3"));
+        assert_eq!(
+            caller("dagj", Some("dagj.A3")).unwrap().as_deref(),
+            Some("A3")
+        );
+        // Only the connection's own name is taken off, and only before a dot.
+        assert_eq!(
+            caller("dagj", Some("dagjA3")).unwrap().as_deref(),
+            Some("dagjA3")
+        );
+        assert_eq!(caller("x", Some("y.A3")).unwrap().as_deref(), Some("y.A3"));
+        let longest = "a".repeat(MAX_CALLER_CHARS);
+        assert!(caller("dagj", Some(&longest)).is_ok());
+        for refused in [
+            "春泥C5",
+            "A3 final",
+            "a/b",
+            ".A3",
+            "A3.",
+            "-A3",
+            "A3_",
+            "a..b",
+            "dagj.",
+            &"a".repeat(MAX_CALLER_CHARS + 1),
+        ] {
+            let e = caller("dagj", Some(refused)).unwrap_err();
+            assert_eq!(e.code, ErrorCode::InvalidArgument, "{refused}");
+            assert!(e.hint.contains("Field agent"), "{refused}: {}", e.hint);
+        }
     }
 
     fn reply_of(line: &str) -> Value {
@@ -1855,6 +2451,23 @@ mod tests {
                 ("last".to_owned(), false),
             ]
         );
+    }
+
+    #[test]
+    fn answers_to_our_pings_are_dropped() {
+        let answer = format!(r#"{{"jsonrpc":"2.0","id":"{KEEPALIVE_PREFIX}3","result":{{}}}}"#);
+        assert_eq!(
+            inspect(answer.as_bytes(), false),
+            Verdict::Reply(Vec::new())
+        );
+        // Anything else with such an id is not ours to drop.
+        for line in [
+            format!(r#"{{"jsonrpc":"2.0","id":"{KEEPALIVE_PREFIX}3","method":"ping"}}"#),
+            r#"{"jsonrpc":"2.0","id":"other-3","result":{}}"#.to_owned(),
+            r#"{"jsonrpc":"2.0","id":3,"result":{}}"#.to_owned(),
+        ] {
+            assert_eq!(inspect(line.as_bytes(), false), Verdict::Forward, "{line}");
+        }
     }
 
     #[test]

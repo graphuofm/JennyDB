@@ -563,6 +563,7 @@ async fn listing_filters_pages_and_previews() {
     let verified = NodeFilter {
         kind: Some("lemma"),
         where_attrs: Some(r#"{"verified": true}"#),
+        ..Default::default()
     };
     let found = store.nodes("work", &verified, 50, None).await.unwrap();
     assert_eq!(found.items.len(), 3);
@@ -871,5 +872,168 @@ async fn readers_and_agents_can_query() {
             b"visible to all"
         );
     }
+    db.drop().await;
+}
+
+/// Issue log #17, #18, #19, #33, #34: listings at the scale of real use. A status
+/// written again under the same path must not come back next to the one it replaced,
+/// a prefix of paths must be a filter, and a listing must say how many there are.
+#[tokio::test]
+async fn current_versions_path_prefixes_and_counts() {
+    let Some((db, store)) = setup().await else {
+        return;
+    };
+    store.create_branch("work", "main", None).await.unwrap();
+    let put = |node: PreparedNode, path: Option<&'static str>| {
+        let store = store.clone();
+        async move {
+            store
+                .write_nodes(std::slice::from_ref(&node))
+                .await
+                .unwrap();
+            let paths: Vec<(String, Option<ObjectId>)> = path
+                .map(|p| (p.to_owned(), Some(node.id)))
+                .into_iter()
+                .collect();
+            store
+                .commit(
+                    &who("a"),
+                    &CommitRequest {
+                        branch: "work",
+                        adds: &[node.id],
+                        paths: &paths,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            node.id
+        }
+    };
+    let status = r#"{"paper": "C5"}"#;
+    let old = put(
+        text_node("paper_status", "C5: round 1", Some(status), &[]),
+        Some("chunni/C5/status"),
+    )
+    .await;
+    let new = put(
+        text_node("paper_status", "C5: round 2", Some(status), &[]),
+        Some("chunni/C5/status"),
+    )
+    .await;
+    let mut reviews = Vec::new();
+    for (i, path) in [
+        "chunni/C5/review/1",
+        "chunni/C5/review/2",
+        "chunni/C6/review/1",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        reviews.push(
+            put(
+                text_node("review_point", &format!("point {i}"), None, &[]),
+                Some(path),
+            )
+            .await,
+        );
+    }
+    let note = put(text_node("note", "no path", None, &[]), None).await;
+
+    let list = |filter: NodeFilter<'static>| {
+        let store = store.clone();
+        async move {
+            let page = store.nodes("work", &filter, 100, None).await.unwrap();
+            let total = store.count_nodes("work", &filter).await.unwrap();
+            assert_eq!(total as usize, page.items.len());
+            page.items
+                .into_iter()
+                .map(|n| n.id)
+                .collect::<BTreeSet<_>>()
+        }
+    };
+    // Every version, as before.
+    let all = list(NodeFilter {
+        kind: Some("paper_status"),
+        ..Default::default()
+    })
+    .await;
+    assert_eq!(all, BTreeSet::from([old, new]));
+    // Only the current one; facts never named by a path stay.
+    let current = list(NodeFilter {
+        exclude_replaced: true,
+        ..Default::default()
+    })
+    .await;
+    let mut expected: BTreeSet<ObjectId> = reviews.iter().copied().collect();
+    expected.extend([new, note]);
+    assert_eq!(current, expected);
+    // By prefix of path.
+    let c5 = list(NodeFilter {
+        path_prefix: Some("chunni/C5/review/"),
+        ..Default::default()
+    })
+    .await;
+    assert_eq!(c5, BTreeSet::from([reviews[0], reviews[1]]));
+    let none = list(NodeFilter {
+        path_prefix: Some("chunni/C9/"),
+        ..Default::default()
+    })
+    .await;
+    assert!(none.is_empty());
+    // A replaced version is pointed at by no path now, so a prefix never finds it.
+    let status_only = list(NodeFilter {
+        path_prefix: Some("chunni/C5/status"),
+        ..Default::default()
+    })
+    .await;
+    assert_eq!(status_only, BTreeSet::from([new]));
+
+    // The paths of listed nodes.
+    let paths = store
+        .paths_of("work", &[old, new, reviews[2], note])
+        .await
+        .unwrap();
+    assert_eq!(
+        paths,
+        [
+            ("chunni/C5/status".to_owned(), new),
+            ("chunni/C6/review/1".to_owned(), reviews[2])
+        ]
+    );
+    assert!(store.paths_of("work", &[]).await.unwrap().is_empty());
+
+    // Near misses: the same place under another name, or another case.
+    let near = store
+        .similar_paths("work", "chunni/P5/status", 3)
+        .await
+        .unwrap();
+    assert_eq!(near[0], "chunni/C5/status", "{near:?}");
+    let near = store
+        .similar_paths("work", "Chunni/C5/Status", 3)
+        .await
+        .unwrap();
+    assert_eq!(near[0], "chunni/C5/status", "{near:?}");
+    assert!(
+        store
+            .similar_paths("work", "zzz", 3)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    let bad = store
+        .nodes(
+            "work",
+            &NodeFilter {
+                path_prefix: Some("a\nb"),
+                ..Default::default()
+            },
+            10,
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(bad.code, ErrorCode::InvalidArgument);
     db.drop().await;
 }

@@ -645,7 +645,7 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
 name = "jennydb-cli"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "base64",
  "clap",
@@ -663,7 +663,7 @@ dependencies = [
 
 [[package]]
 name = "jennydb-core"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "blake3",
  "ciborium",
@@ -675,7 +675,7 @@ dependencies = [
 
 [[package]]
 name = "jennydb-merge"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "deadpool-postgres",
  "jennydb-core",
@@ -686,7 +686,7 @@ dependencies = [
 
 [[package]]
 name = "jennydb-py"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "jennydb-cli",
  "jennydb-core",
@@ -699,7 +699,7 @@ dependencies = [
 
 [[package]]
 name = "jennydb-store"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "deadpool-postgres",
  "jennydb-core",
