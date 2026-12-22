@@ -1,0 +1,78 @@
+---
+source: crates/jennydb-cli/tests/mcp.rs
+expression: value
+---
+{
+  "node": {
+    "id": "[id]",
+    "short_id": "[short]",
+    "kind": "lemma",
+    "preview": "f is never 0",
+    "written_by": [
+      {
+        "agent": "a17",
+        "model": "test-model",
+        "session": "[session]",
+        "db_user": "[role]",
+        "commit": "[id]",
+        "at": "[time]"
+      }
+    ]
+  },
+  "ref": "agents/a17/lemma",
+  "dependents": [
+    {
+      "id": "[id]",
+      "short_id": "[short]",
+      "kind": "result",
+      "preview": "g = 1/f is defined everywhere",
+      "depth": 1,
+      "on_ref": true,
+      "replaced": false,
+      "written_by": [
+        {
+          "agent": "a17",
+          "model": "test-model",
+          "session": "[session]",
+          "db_user": "[role]",
+          "commit": "[id]",
+          "at": "[time]"
+        }
+      ]
+    }
+  ],
+  "links": [
+    {
+      "id": "[id]",
+      "short_id": "[short]",
+      "kind": "link",
+      "note": "f(2) = 0, so the lemma is false",
+      "depth": 1,
+      "on_ref": false,
+      "replaced": false,
+      "written_by": [
+        {
+          "agent": "b9",
+          "model": "test-model",
+          "session": "[session]",
+          "db_user": "[role]",
+          "commit": "[id]",
+          "at": "[time]"
+        },
+        {
+          "agent": "b9",
+          "model": "test-model",
+          "session": "[session]",
+          "db_user": "[role]",
+          "commit": "[id]",
+          "at": "[time]"
+        }
+      ],
+      "relation": "contradicts",
+      "from": "[id]",
+      "to": "[id]"
+    }
+  ],
+  "total": 2,
+  "truncated": false
+}

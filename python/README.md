@@ -25,7 +25,16 @@ if db.claim("subgoal/lemma-42"):
 print(db.stats().dedup_ratio)
 ```
 
-Postgres 15 to 18 is the only dependency: no extensions, no superuser, no extra
+An admin can say from Python, as with `jennydb access`, who may create which branches
+and merge into which targets, and who each database role is:
+
+```python
+db.grant_access("team_a", "branch", "teams/a/*", note="team A works here")
+db.allowed("alice", "branch", "teams/a/lemma-42")
+db.set_principal("lit_agent", name="Literature agent", kind="agent", responsible="alice")
+```
+
+Postgres 15 to 19 is the only dependency: no extensions, no superuser, no extra
 services.
 
 ## The command line and the MCP server

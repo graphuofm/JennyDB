@@ -844,3 +844,305 @@ async fn small_conveniences() {
     assert!(String::from_utf8_lossy(&stats).contains("produced/stored"));
     db.drop().await;
 }
+
+/// SPEC A.15: `jennydb link` and `jennydb impact`.
+#[tokio::test]
+async fn links_and_impact() {
+    let Some(db) = TestDb::create().await else {
+        return;
+    };
+    let url = db.conn_string(None);
+    let u = url.as_str();
+    ok(u, &["init"]);
+    ok(u, &["branch", "create", "work"]);
+    let fact =
+        id_of(&ok(u, &["put", "work", "--kind", "fact", "--text", "f(0) = 1"])["nodes"][0]["id"]);
+    let lemma = id_of(
+        &ok(
+            u,
+            &[
+                "put",
+                "work",
+                "--kind",
+                "lemma",
+                "--text",
+                "f is never 0",
+                "--from",
+                &fact,
+            ],
+        )["nodes"][0]["id"],
+    );
+    let counter =
+        id_of(&ok(u, &["put", "work", "--kind", "fact", "--text", "f(2) = 0"])["nodes"][0]["id"]);
+    let linked = ok(
+        u,
+        &[
+            "link",
+            "work",
+            &counter[..10],
+            &lemma[..10],
+            "--relation",
+            "contradicts",
+            "--note",
+            "f(2) = 0",
+        ],
+    );
+    assert_eq!(linked["link"]["relation"], "contradicts");
+    assert_eq!(linked["link"]["to"], serde_json::json!(lemma));
+    let link = id_of(&linked["link"]["id"]);
+
+    let impact = ok(u, &["impact", &fact, "--ref", "work"]);
+    assert_eq!(impact["total"], 2, "the lemma, and the link to it");
+    assert_eq!(impact["dependents"][0]["id"], serde_json::json!(lemma));
+    assert_eq!(impact["dependents"][0]["written_by"][0]["agent"], "tester");
+    assert_eq!(impact["links"][0]["id"], serde_json::json!(link));
+    assert_eq!(impact["links"][0]["depth"], 2);
+    assert_eq!(impact["links"][0]["on_ref"], true);
+    assert_eq!(
+        ok(u, &["impact", &fact])["links"][0]["on_ref"],
+        false,
+        "main has none of it"
+    );
+    assert_eq!(ok(u, &["impact", &fact, "--depth", "1"])["total"], 1);
+
+    let (code, out) = text(u, &["impact", &lemma, "--ref", "work"]);
+    assert_eq!(code, 0);
+    let out = String::from_utf8(out).unwrap();
+    assert!(
+        out.contains(&format!(
+            "link {} contradicts {}",
+            &counter[..12],
+            &lemma[..12]
+        )),
+        "{out}"
+    );
+    assert!(out.contains("by tester"), "{out}");
+    let (_, out) = text(u, &["impact", &link, "--ref", "work"]);
+    assert!(
+        String::from_utf8(out)
+            .unwrap()
+            .contains("Nothing is derived")
+    );
+
+    assert_eq!(
+        fails(
+            u,
+            "tester",
+            &["link", "work", &fact, &fact, "--relation", "supports"]
+        ),
+        (2, "INVALID_ARGUMENT".to_owned())
+    );
+    assert_eq!(
+        fails(
+            u,
+            "tester",
+            &["link", "work", &fact, &lemma, "--relation", "Bad Word"]
+        ),
+        (2, "INVALID_ARGUMENT".to_owned())
+    );
+    assert_eq!(
+        fails(u, "tester", &["impact", "0123456789abcdef"]),
+        (4, "NODE_NOT_FOUND".to_owned())
+    );
+}
+
+/// SPEC A.16: `jennydb access`, and what agents see of it.
+#[tokio::test]
+async fn access_rules_and_principals() {
+    let Some(mut db) = TestDb::create().await else {
+        return;
+    };
+    let owner_url = db.conn_string(None);
+    let o = owner_url.as_str();
+    ok(o, &["init"]);
+    let team = db.create_login_role("jdb_team", "").await;
+    let agent = db
+        .create_login_role("jdb_lit", &format!("IN ROLE jennydb_agent, {team}"))
+        .await;
+    let agent_url = db.conn_string(Some(&agent));
+    let a = agent_url.as_str();
+
+    let listed = ok(o, &["access", "list"]);
+    assert_eq!(listed["rules"], serde_json::json!([]));
+    let (_, out) = text(o, &["access", "list"]);
+    assert!(
+        String::from_utf8(out)
+            .unwrap()
+            .contains("none: every agent may")
+    );
+    assert_eq!(ok(a, &["status"])["access"]["branch"], Value::Null);
+
+    let rule = ok(
+        o,
+        &[
+            "access",
+            "grant",
+            &team,
+            "branch",
+            "teams/a/*",
+            "--note",
+            "team A",
+        ],
+    );
+    assert_eq!(rule["pattern"], "teams/a/*");
+    assert_eq!(rule["note"], "team A");
+    ok(o, &["access", "grant", "public", "branch", "runs/*"]);
+    let id = rule["id"].as_i64().unwrap().to_string();
+
+    let check = |name: &str| ok(o, &["access", "check", &agent, "branch", name])["allowed"].clone();
+    assert_eq!(check("teams/a/x"), true);
+    assert_eq!(check("teams/b/x"), false);
+    let (_, out) = text(o, &["access", "check", &agent, "branch", "teams/b/x"]);
+    assert!(
+        String::from_utf8(out)
+            .unwrap()
+            .contains("may not branch teams/b/x")
+    );
+
+    ok(a, &["branch", "create", "teams/a/lemma"]);
+    assert_eq!(
+        fails(a, "lit", &["branch", "create", "teams/b/lemma"]).1,
+        "PERMISSION_DENIED"
+    );
+    let status = ok(a, &["status"]);
+    assert_eq!(
+        status["access"]["branch"],
+        serde_json::json!(["runs/*", "teams/a/*"])
+    );
+    assert_eq!(
+        status["access"]["merge"],
+        Value::Null,
+        "merges are not limited"
+    );
+    // Agents cannot make rules.
+    assert_eq!(
+        fails(a, "lit", &["access", "grant", &agent, "branch", "*"]).1,
+        "PERMISSION_DENIED"
+    );
+    assert_eq!(
+        fails(
+            o,
+            "admin",
+            &["access", "grant", "no_such_role_x", "branch", "*"]
+        )
+        .1,
+        "INVALID_ARGUMENT"
+    );
+
+    // Who the agent's role is, shown with what it wrote.
+    let described = ok(
+        o,
+        &[
+            "access",
+            "describe",
+            &agent,
+            "--name",
+            "Literature agent",
+            "--kind",
+            "agent",
+            "--responsible",
+            &team,
+        ],
+    );
+    assert_eq!(described["name"], "Literature agent");
+    let node = ok(
+        a,
+        &[
+            "put",
+            "teams/a/lemma",
+            "--kind",
+            "note",
+            "--text",
+            "found it",
+        ],
+    )["nodes"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let why = ok(o, &["why", &node]);
+    assert_eq!(
+        why["tree"][0]["attestations"][0]["db_user_is"],
+        serde_json::json!({ "name": "Literature agent", "kind": "agent", "responsible": team })
+    );
+
+    let revoked = ok(o, &["access", "revoke", &id]);
+    assert!(revoked["revoked_by"].is_string());
+    assert_eq!(
+        ok(o, &["access", "list"])["rules"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        ok(o, &["access", "list", "--all"])["rules"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(
+        fails(o, "admin", &["access", "revoke", &id]).1,
+        "INVALID_ARGUMENT"
+    );
+    assert_eq!(ok(o, &["access", "forget", &agent])["removed"], true);
+    assert_eq!(ok(o, &["access", "forget", &agent])["removed"], false);
+}
+
+/// SPEC A.17: JENNYDB_PASSWORD_COMMAND supplies the password, as company sign-in tokens
+/// need, and a command that fails says so without showing what it printed.
+#[cfg(unix)]
+#[tokio::test]
+async fn passwords_from_a_command() {
+    let Some(mut db) = TestDb::create().await else {
+        return;
+    };
+    ok(db.conn_string(None).as_str(), &["init"]);
+    let role = db
+        .create_login_role("jdb_token", "IN ROLE jennydb_agent")
+        .await;
+    // The role's password is its name. Leave it out of the connection string.
+    let url: String = db
+        .conn_string(Some(&role))
+        .split(' ')
+        .filter(|part| !part.starts_with("password="))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let marker = std::env::temp_dir().join(format!("jennydb-token-{role}"));
+    let _ = std::fs::remove_file(&marker);
+    let with_command = |command: String| {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_jennydb"));
+        for (name, _) in std::env::vars() {
+            if name.starts_with("JENNYDB_") {
+                c.env_remove(name);
+            }
+        }
+        c.env("JENNYDB_URL", &url)
+            .env("JENNYDB_PASSWORD_COMMAND", command)
+            .args(["--json", "status"])
+            .output()
+            .unwrap()
+    };
+    let out = with_command(format!("touch '{}'; printf %s {role}", marker.display()));
+    let value: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(value["ok"], true, "{value}");
+    assert_eq!(value["data"]["db_user"], role.as_str());
+    assert!(marker.exists(), "the command ran");
+    std::fs::remove_file(&marker).unwrap();
+
+    let out = with_command("echo SECRET-TOKEN; echo 'token expired' >&2; exit 1".to_owned());
+    let value: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(value["error"]["code"], "CONNECTION_FAILED");
+    assert!(
+        value["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("token expired")
+    );
+    let all = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!all.contains("SECRET-TOKEN"), "{all}");
+}

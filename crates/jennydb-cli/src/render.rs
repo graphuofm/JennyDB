@@ -2,7 +2,9 @@
 
 use base64::Engine;
 use jennydb_core::ObjectId;
-use jennydb_store::{Attestation, CommitInfo, NodeInfo, RefInfo};
+use std::collections::HashMap;
+
+use jennydb_store::{Attestation, CommitInfo, Impact, NodeInfo, RefInfo};
 use serde_json::{Value, json};
 
 /// Milliseconds since the Unix epoch as an RFC 3339 UTC timestamp.
@@ -75,13 +77,90 @@ pub fn reference(r: &RefInfo) -> Value {
 }
 
 pub fn attestation(a: &Attestation) -> Value {
-    json!({
+    let mut value = json!({
         "agent": a.agent,
         "model": a.model,
         "session": a.session,
         "db_user": a.db_user,
         "commit": a.commit_id.to_hex(),
         "at": rfc3339(a.at_ms),
+    });
+    // SPEC A.16: who the database role is, when an admin has said so.
+    if let Some((name, kind, responsible)) = &a.principal {
+        value["db_user_is"] = json!({ "name": name, "kind": kind, "responsible": responsible });
+    }
+    value
+}
+
+/// A link's own fields, for listings (SPEC A.15).
+pub fn link(l: &jennydb_core::Link) -> Value {
+    json!({
+        "relation": l.relation,
+        "from": l.from.to_hex(),
+        "to": l.to.to_hex(),
+    })
+}
+
+/// What depends on a fact (SPEC A.15): the derived facts and the links apart, each with
+/// who wrote it and, when the hooks recorded it, the run. `preview` shortens previews.
+pub fn impact(
+    impact: &Impact,
+    reference: &str,
+    attestations: &[Attestation],
+    runs: &HashMap<String, String>,
+    preview: impl Fn(&str) -> String,
+) -> Value {
+    let written_by = |id: &ObjectId| -> Vec<Value> {
+        attestations
+            .iter()
+            .filter(|a| a.node_id == *id)
+            .map(|a| {
+                let mut value = attestation(a);
+                if let Some(run) = runs.get(&a.agent) {
+                    value["run"] = json!(run);
+                }
+                value
+            })
+            .collect()
+    };
+    let brief = |n: &NodeInfo| {
+        json!({
+            "id": n.id.to_hex(),
+            "short_id": n.id.short(),
+            "kind": n.kind,
+            "preview": n.preview.as_deref().map(&preview),
+        })
+    };
+    let mut dependents = Vec::new();
+    let mut links = Vec::new();
+    for item in &impact.items {
+        let mut value = brief(&item.info);
+        value["depth"] = json!(item.depth);
+        value["on_ref"] = json!(item.on_ref);
+        value["replaced"] = json!(item.replaced);
+        value["written_by"] = Value::Array(written_by(&item.info.id));
+        match &item.link {
+            Some(l) => {
+                let fields = link(l);
+                for key in ["relation", "from", "to"] {
+                    value[key] = fields[key].clone();
+                }
+                value["note"] = value["preview"].take();
+                value.as_object_mut().map(|o| o.remove("preview"));
+                links.push(value);
+            }
+            None => dependents.push(value),
+        }
+    }
+    let mut node = brief(&impact.node);
+    node["written_by"] = Value::Array(written_by(&impact.node.id));
+    json!({
+        "node": node,
+        "ref": reference,
+        "dependents": dependents,
+        "links": links,
+        "total": impact.total,
+        "truncated": (impact.items.len() as u64) < impact.total,
     })
 }
 

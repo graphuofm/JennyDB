@@ -15,5 +15,9 @@ expression: value
     "branches": 2
   },
   "claims": [],
-  "claims_total": 0
+  "claims_total": 0,
+  "access": {
+    "branch": null,
+    "merge": null
+  }
 }

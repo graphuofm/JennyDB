@@ -99,7 +99,7 @@ def test_mcp_server_over_standard_input_and_output(url):
 
         send({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
         tools = [tool["name"] for tool in reply(2)["result"]["tools"]]
-        assert len(tools) == 12 and "jennydb_put" in tools
+        assert len(tools) == 14 and "jennydb_put" in tools
 
         send({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
               "params": {"name": "jennydb_status", "arguments": {}}})

@@ -7,6 +7,6 @@ expression: "ok(u, &[\"version\"])"
   "format_version": 1,
   "schema_versions": {
     "min": 1,
-    "max": 3
+    "max": 6
   }
 }

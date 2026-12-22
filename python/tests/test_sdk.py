@@ -417,6 +417,34 @@ def test_derivation(db):
     assert len(db.derivation(axiom)) == 1
 
 
+def test_links_and_impact(db):
+    br = db.branch(task="t")
+    axiom = br.put("axiom", "0 is a number")
+    lemma = br.put("lemma", "n + 0 = n", derived_from=[axiom])
+    counter = br.put("fact", "a counterexample")
+    # Ends may be put earlier in the same commit.
+    link = br.link(counter, axiom, "contradicts", note="fails for n = 0")
+    br.commit()
+    assert db.get(link).kind == "link"
+    assert db.get(link).derived_from == [counter.id, axiom.id]
+    impact = db.impact(axiom, ref=br.name)
+    assert impact.node.id == axiom.id
+    assert impact.total == 2
+    assert impact.authors == [db.agent]
+    by_id = {i.node.id: i for i in impact.items}
+    assert by_id[lemma.id].depth == 1 and by_id[lemma.id].link is None
+    assert by_id[lemma.id].on_ref and by_id[lemma.id].authors == [db.agent]
+    assert by_id[link.id].link == jennydb.Link("contradicts", counter.id, axiom.id)
+    # main has none of it yet.
+    assert not any(i.on_ref for i in db.impact(axiom).items)
+    assert db.impact(lemma).total == 0
+    assert len(db.impact(axiom, limit=1).items) == 1
+    with pytest.raises(jennydb.InvalidArgument):
+        br.link(axiom, axiom, "supports")
+    with pytest.raises(jennydb.InvalidArgument):
+        br.link(axiom, lemma, "Not A Word")
+
+
 def test_stats(db):
     empty = db.stats()
     assert isinstance(empty, jennydb.Stats)
@@ -606,6 +634,131 @@ def test_kv(db):
         assert db.kv_get("scalar")[0] == value
     with pytest.raises(jennydb.InvalidArgument):
         db.kv_set("config", object(), expected_version=3)
+
+
+# ---- access (SPEC A.16, A.20) ----------------------------------------------------------
+
+
+@pytest.fixture
+def admin(server, database):
+    """A member of jennydb_admin, which is not the schema owner."""
+    role = server.create_role("IN ROLE jennydb_admin")
+    return role, jennydb.connect(server.url(database, role), agent="boss")
+
+
+@pytest.fixture
+def member(server, database):
+    """``(team, role, database)``: an ordinary agent role that is in a team's group role."""
+    team = server.create_role("")
+    role = server.create_role(f"IN ROLE jennydb_agent, {team}")
+    return team, role, jennydb.connect(server.url(database, role), agent="b22")
+
+
+def test_access_rules(admin, member):
+    boss_role, boss = admin
+    team, role, agent = member
+    assert boss.access_rules() == []
+    assert agent.allowed(role, "branch", "teams/b/x"), "no rule, no limit"
+
+    rule = boss.grant_access(team, "branch", "teams/a/*", note="team A")
+    assert (rule.role, rule.action, rule.pattern, rule.note) == (team, "branch", "teams/a/*", "team A")
+    assert rule.granted_by == boss_role
+    assert abs(utc_now() - rule.granted_at) < datetime.timedelta(minutes=5)
+    assert rule.revoked_by is None and rule.revoked_at is None
+    everyone = boss.grant_access("public", "branch", "runs/*")
+    assert everyone.role == "public" and everyone.note is None
+    assert agent.access_rules() == [rule, everyone], "everyone can read the rules"
+
+    assert agent.allowed(role, "branch", "teams/a/x") is True
+    assert agent.allowed(role, "branch", "teams/b/x") is False
+    assert agent.allowed(boss_role, "branch", "teams/b/x"), "admins are not limited"
+    assert agent.allowed(role, "merge", "main"), "merges have no rule"
+    # The answer is what the database enforces.
+    agent.branch("teams/a/x")
+    with pytest.raises(jennydb.PermissionDenied) as raised:
+        agent.branch("teams/b/x")
+    assert "teams/a/*" in raised.value.hint
+
+    revoked = boss.revoke_access(rule.id)
+    assert (revoked.id, revoked.revoked_by) == (rule.id, boss_role)
+    assert revoked.revoked_at is not None and revoked.revoked_at >= rule.granted_at
+    assert boss.access_rules() == [everyone]
+    assert boss.access_rules(include_revoked=True) == [revoked, everyone]
+    assert not agent.allowed(role, "branch", "teams/a/x")
+    with pytest.raises(jennydb.InvalidArgument):
+        boss.revoke_access(rule.id)
+
+
+def test_merge_rules(admin, member):
+    _, boss = admin
+    team, role, agent = member
+    boss.grant_access(team, "merge", "teams/a/main")
+    br = agent.branch(task="t")
+    br.put("note", "x")
+    br.commit()
+    assert not agent.allowed(role, "merge", "main")
+    with pytest.raises(jennydb.PermissionDenied) as raised:
+        agent.merge_request(br.name)
+    assert "teams/a/main" in raised.value.hint
+
+
+def test_principals(admin, member):
+    boss_role, boss = admin
+    team, role, agent = member
+    assert boss.principals() == []
+    person = boss.set_principal(team, name="Team A")
+    assert (person.kind, person.contact, person.responsible) == ("person", None, None)
+    first = boss.set_principal(
+        role, name="Literature agent", kind="agent", contact="lit@example.com", responsible=team
+    )
+    assert (first.role, first.name, first.kind) == (role, "Literature agent", "agent")
+    assert (first.contact, first.responsible, first.updated_by) == ("lit@example.com", team, boss_role)
+    assert abs(utc_now() - first.updated_at) < datetime.timedelta(minutes=5)
+    assert agent.principals() == sorted([person, first], key=lambda p: p.role), "everyone can read them"
+
+    # Describing a role again replaces all of it.
+    second = boss.set_principal(role, name="Nightly job", kind="service")
+    assert (second.name, second.kind, second.contact, second.responsible) == ("Nightly job", "service", None, None)
+
+    assert boss.remove_principal(role) is True
+    assert boss.remove_principal(role) is False
+    assert boss.principals() == [person]
+
+
+def test_only_admins_manage_access(db, member):
+    team, role, agent = member
+    rule = db.grant_access(team, "branch", "teams/a/*")  # the schema owner may
+    known = db.set_principal(role, name="Literature agent", kind="agent")
+    for refused in (
+        lambda: agent.grant_access(role, "branch", "*"),
+        lambda: agent.revoke_access(rule.id),
+        lambda: agent.set_principal(role, name="The boss"),
+        lambda: agent.remove_principal(role),
+    ):
+        with pytest.raises(jennydb.PermissionDenied) as raised:
+            refused()
+        assert raised.value.code == "PERMISSION_DENIED" and raised.value.hint
+    assert db.access_rules(include_revoked=True) == [rule]
+    assert db.principals() == [known]
+
+
+def test_access_validates(db, member):
+    team, role, _ = member
+    for wrong in (
+        lambda: db.grant_access("no_such_role_anywhere", "branch", "*"),
+        lambda: db.grant_access(team, "delete", "*"),
+        lambda: db.grant_access(team, "branch", "teams/*/x"),
+        lambda: db.grant_access(team, "branch", "*", note=5),
+        lambda: db.revoke_access(12345),
+        lambda: db.revoke_access("1"),
+        lambda: db.allowed(role, "delete", "main"),
+        lambda: db.set_principal(role, name=" "),
+        lambda: db.set_principal(role, name="x", kind="robot"),
+    ):
+        with pytest.raises(jennydb.InvalidArgument) as raised:
+            wrong()
+        assert raised.value.hint
+    assert db.access_rules() == [] and db.principals() == []
 
 
 # ---- errors, permissions, threads ------------------------------------------------------

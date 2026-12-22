@@ -21,7 +21,7 @@ jennydb-core = { workspace = true }
 deadpool-postgres = { workspace = true }
 rustls = { workspace = true }
 rustls-native-certs = { workspace = true }
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["process"] }
 tokio-postgres = { workspace = true }
 tokio-postgres-rustls = { workspace = true }
 webpki-roots = { workspace = true }

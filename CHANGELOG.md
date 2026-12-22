@@ -4,6 +4,65 @@ Every release of JennyDB, newest first. Three version numbers are kept apart: th
 software version (below), the object `format_version`, and the schema migrations.
 `jennydb version` prints all three.
 
+## 0.1.4 (2026-12-22)
+
+**Upgrading from 0.1.2:** upgrade every client first, then run `jennydb init` once as the
+owner of the schema. It adds schema migrations 4 to 6, which older clients refuse.
+Version 0.1.3 was never published, so this release also brings what is listed under it in
+the changelog: links between facts and `jennydb_impact`, access rules, who each database
+role is, and sign-in with short-lived company tokens (`JENNYDB_PASSWORD_COMMAND`).
+
+- **An empty answer says why.** When the filters of `jennydb_query` match nothing, the
+  result says how many facts there are without them, and lists the kinds and attribute
+  keys in use. The description of `where` no longer shows an example key: models copied
+  it, got an empty list, and took it to mean that nothing was known.
+- **Listings stay fast as history grows.** `jennydb_query` took up to a second or more on
+  a line of 1000 to 2700 commits, because Postgres picked a bad plan; it now takes about
+  10 ms there. Merges on such histories are faster too, once **schema migration 6** is
+  applied.
+- **Correcting a wrong fact.** The instructions of the MCP server now give all the
+  steps, including `jennydb_retract`: a `supersedes` link alone leaves the wrong fact in
+  every listing. `jennydb_read` says when a fact has been withdrawn or replaced, and
+  `jennydb_impact` (also `jennydb impact` and `Database.impact`) marks dependents that a
+  newer version has already replaced.
+- `jennydb_claim` says who holds a key when a release releases nothing.
+- **Access rules from Python.** `Database.access_rules`, `grant_access`, `revoke_access`,
+  `allowed`, `principals`, `set_principal` and `remove_principal` do what
+  `jennydb access` does.
+- Input mistakes in access rules, such as a note that is too long or a role that does
+  not exist, are named instead of reported as `INTERNAL`.
+- **Postgres 19** is tested in CI like 15 to 18, and `jennydb doctor` no longer warns
+  about it.
+- **PgBouncer in transaction mode** is tested in CI. It needs PgBouncer 1.21 or newer
+  with `max_prepared_statements` above 0; without that, the error now says what to
+  change instead of `INTERNAL`. Use 1.26.2 or newer, which fixes security holes in
+  transaction mode. See "Behind PgBouncer" in the README.
+
+## 0.1.3 (not published; part of 0.1.4)
+
+- **Links between facts, and what a wrong fact affects.** `jennydb_link` (and
+  `jennydb link`, `Branch.link`) records how one fact relates to another, like a
+  counterexample that `contradicts` a lemma, or a new result that `supersedes` an old
+  one. `jennydb_impact` (and `jennydb impact`, `Database.impact`) lists everything
+  derived from a fact, directly or not, and the links to it, on every branch, with who
+  wrote each and whether a given branch still shows it. A link is an ordinary fact of
+  kind `link`: it is merged, retracted and attributed like any other.
+- **Who may do what.** `jennydb access grant ROLE branch|merge PATTERN` limits which
+  branches the members of a role may create (`teams/a/*`) and which targets they may
+  ask to merge into (`teams/a/main`). The database enforces the rules for every client;
+  revoked rules are kept. `jennydb_status` and `jennydb status` show an agent its own
+  rules, and a refusal names what is allowed.
+- **Who is who.** `jennydb access describe ROLE --name ... --kind person|agent|service
+  --responsible ROLE` records who a database login is and who answers for it; every
+  attestation then shows it (`db_user_is`), in `why`, `impact` and the SDK.
+- **Company sign-in.** `JENNYDB_PASSWORD_COMMAND` names a command that prints the
+  password, run for new connections: the short-lived tokens of Amazon RDS IAM,
+  Microsoft Entra ID or Google Cloud SQL IAM work without storing a password. What it
+  prints is never shown; when it fails, its error output is.
+- **Schema migrations 4 and 5** add query functions, access rules and principals. Run
+  `jennydb init` once as the owner of the schema; until then everything else keeps
+  working, and `jennydb doctor` says what is pending.
+
 ## 0.1.2 (2026-12-20)
 
 - **Who did what, recorded by Claude Code hooks.** `jennydb hook settings` prints

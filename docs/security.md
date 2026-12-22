@@ -16,7 +16,9 @@ Status: this page describes what JennyDB 0.1 enforces.
 | `jennydb_agent` | each agent | add objects, nodes and commits; create, move and delete **its own** branches; claim leases; request merges |
 | `jennydb_reader` | people, dashboards | read |
 
-Give every agent its own login role that is a member of `jennydb_agent`. Everything
+Give every agent its own login role that is a member of `jennydb_agent`, and every
+team a group role that its agents and people are members of: access rules
+(`jennydb access grant`) are written for group roles. Everything
 below that says "its own" is decided by the database role, not by a name the agent sends.
 
 ## What the database enforces
@@ -57,6 +59,13 @@ below that says "its own" is decided by the database role, not by a name the age
   target it applies its own configured policy and ignores the one sent with the request.
   For an unprotected target it merges only when the role that asked owns that branch,
   so the queue cannot be used to write into someone else's branch.
+- **Access rules** (`jennydb access`, migration 5) narrow who may create branches with
+  which names and ask for merges into which targets. Triggers on `jennydb.refs` and
+  `jennydb.merge_queue` enforce them for every client. Rules can only be added and
+  revoked by admins, revoked rules stay in the table with who revoked them, and no role
+  but the owner can delete one. They never widen what the roles above allow.
+- **Who a role is** (`jennydb access describe`) is set by admins only; an agent cannot
+  name itself after a person.
 - **Privileged functions are not reachable.** No trigger function, and no function that
   runs with the owner's rights other than the two delete helpers, can be executed by any
   role. The audit function also refuses to run for any table but `jennydb.refs`.
@@ -127,6 +136,10 @@ protected branch, deletes a branch, changes who owns one or collects garbage.
    `jennydb_merger`. Operators use `jennydb_admin`. Nobody but the installer uses the owner.
 3. Connect with `sslmode=verify-full` (and `sslrootcert=` for a private CA such as the
    Amazon RDS bundle). Keep the connection string in `JENNYDB_URL`, not on the command line.
+   Where the company's identity provider can sign people and services in to Postgres
+   (Amazon RDS IAM, Microsoft Entra ID, Google Cloud SQL IAM), use it: set
+   `JENNYDB_PASSWORD_COMMAND` to the command that prints a token, and no password is
+   stored anywhere.
 4. Roles are shared by all databases of a Postgres server. If several tenants share a
    server, revoke the default connect right and grant it per tenant:
    `REVOKE CONNECT ON DATABASE tenant_a FROM PUBLIC; GRANT CONNECT ON DATABASE tenant_a TO agent_a1;`
@@ -139,7 +152,9 @@ protected branch, deletes a branch, changes who owns one or collects garbage.
 7. Give agent roles a `lock_timeout` and an `idle_in_transaction_session_timeout`, for
    example `ALTER ROLE agent_a1 SET idle_in_transaction_session_timeout = '60s';`. On
    Postgres 16 and later, grant membership with
-   `GRANT jennydb_agent TO agent_a1 WITH INHERIT TRUE, SET FALSE;`.
+   `GRANT jennydb_agent TO agent_a1 WITH INHERIT TRUE, SET FALSE;`. Behind PgBouncer in
+   transaction mode the `lock_timeout` is required, and PgBouncer must be 1.26.2 or newer
+   (or have its security fixes): before that, one database user could run SQL as another.
 8. The four `jennydb_*` roles must be plain group roles: no login, no server-wide
    attributes. `jennydb init` refuses to use them otherwise, and `doctor` checks it.
 9. Run `jennydb doctor` after installation and after upgrades. It verifies the audit
@@ -151,7 +166,9 @@ protected branch, deletes a branch, changes who owns one or collects garbage.
 The permission model was attacked on a real Postgres by independent reviewers acting as
 a malicious agent and as a compromised merge worker. Every attack that worked is now a
 regression test (`crates/jennydb-store/tests/redteam.rs` and `hardening.rs`). Not yet
-covered: Postgres 15, 17 and 18 run only in CI; connection poolers; Amazon RDS itself.
+covered: Postgres 15, 17 and 18 run only in CI; attacks
+through a connection pooler (the tests pass through PgBouncer, but nobody has attacked
+the permissions behind one); Amazon RDS itself.
 
 ## Reporting a vulnerability
 

@@ -142,9 +142,10 @@ Workflow:
 3. Call jennydb_branch once to get your own branch. Never write to main directly.
 4. Save results with jennydb_put. Put the ids of the facts you used in derived_from.
 5. When a piece of work is done, call jennydb_merge to submit your branch into main.
+If a fact turns out wrong: save the correction, link it to the wrong fact with jennydb_link (relation supersedes), withdraw the wrong fact with jennydb_retract, and correct what depends on it (jennydb_impact lists that). A link alone does not hide the wrong fact.
 All writes are safe to retry. On any error, follow error.hint.";
 
-/// What a model is shown before it has done anything: the instructions and the twelve
+/// What a model is shown before it has done anything: the instructions and the fourteen
 /// tools with their schemas. Needs no database.
 #[tokio::test]
 async fn the_tool_list_is_locked() {
@@ -171,6 +172,8 @@ async fn the_tool_list_is_locked() {
             "jennydb_log",
             "jennydb_diff",
             "jennydb_why",
+            "jennydb_link",
+            "jennydb_impact",
             "jennydb_merge",
             "jennydb_merge_status",
             "jennydb_claim",
@@ -245,6 +248,8 @@ async fn an_agent_works_through_a_task() {
         len(&ok(&early, "jennydb_query", json!({})).await["items"]),
         0
     );
+    let empty = ok(&early, "jennydb_query", json!({ "kind": "claim" })).await;
+    assert_eq!(empty["note"], "There are no current facts on main.");
     early.cancel().await.unwrap();
 
     // What main already knows, put there through the merge queue.
@@ -309,6 +314,33 @@ async fn an_agent_works_through_a_task() {
         .await["items"]),
         0
     );
+    // SPEC A.18: a filter that matches nothing does not read like an empty database.
+    let guessed = ok(
+        &a,
+        "jennydb_query",
+        json!({ "where": { "subject": "lemma-42" } }),
+    )
+    .await;
+    assert_eq!(guessed["total"], 0);
+    snapshot!("mcp_query_no_match", guessed);
+    for filter in [json!({ "kind": "plan" }), json!({ "path_prefix": "x/" })] {
+        let empty = ok(&a, "jennydb_query", filter).await;
+        assert_eq!(empty["in_use"]["kinds"], guessed["in_use"]["kinds"]);
+        assert_eq!(empty["note"], guessed["note"]);
+    }
+    // The right key with a wrong value: the values in use are listed.
+    let near = ok(
+        &a,
+        "jennydb_query",
+        json!({ "where": { "topic": "lemma 42" } }),
+    )
+    .await;
+    assert_eq!(
+        near["in_use"]["attr_values"],
+        json!({ "topic": ["lemma-7", "lemma-42"] })
+    );
+    // No note when something matched.
+    assert_eq!(known["note"], Value::Null);
 
     // ---- claim the task ----------------------------------------------------------------
     let claim = ok(&a, "jennydb_claim", json!({ "key": "lemma-42" })).await;
@@ -342,6 +374,14 @@ async fn an_agent_works_through_a_task() {
         false,
         "only the holder can release"
     );
+    let refused = ok(
+        &b,
+        "jennydb_claim",
+        json!({ "key": "lemma-42", "release": true }),
+    )
+    .await;
+    assert_eq!(refused["holder"], held["holder"], "it says who holds it");
+    assert!(refused["note"].as_str().unwrap().contains("not yours"));
 
     // ---- a branch of one's own ---------------------------------------------------------
     let branch = ok(&a, "jennydb_branch", json!({ "task": "lemma 42" })).await;
@@ -1681,7 +1721,7 @@ fn malformed_tool_calls_are_answered() {
     assert!(answers[&1]["result"]["serverInfo"].is_object());
     assert_eq!(
         answers[&18]["result"]["tools"].as_array().unwrap().len(),
-        12
+        14
     );
     for id in [10, 11, 12, 13, 14, 15, 16, 19] {
         let result = &answers[&id]["result"];
@@ -1756,7 +1796,7 @@ fn quiet_connections_are_kept_open() {
             continue;
         }
         assert_eq!(message["id"], 2, "{message}");
-        assert_eq!(message["result"]["tools"].as_array().unwrap().len(), 12);
+        assert_eq!(message["result"]["tools"].as_array().unwrap().len(), 14);
         break;
     }
     child.kill().unwrap();
@@ -2015,5 +2055,308 @@ async fn hooks_record_who_did_what() {
     );
 
     client.cancel().await.unwrap();
+    db.drop().await;
+}
+
+/// SPEC A.15: one agent finds that a fact is wrong, records why with a link, and sees
+/// everything that depends on it and who wrote it.
+#[tokio::test]
+async fn wrong_facts_are_traced_with_links_and_impact() {
+    let Some(mut db) = TestDb::create().await else {
+        return;
+    };
+    cli(db.conn_string(None).as_str(), &["init"]);
+    let role = db
+        .create_login_role("jdb_links", "IN ROLE jennydb_agent")
+        .await;
+    let url = db.conn_string(Some(&role));
+    let a17 = start(Some(&url), Some("a17"), "Test Client").await;
+    let b9 = start(Some(&url), Some("b9"), "Test Client").await;
+
+    let mine = ok(&a17, "jennydb_branch", json!({ "task": "lemma" })).await["branch"].clone();
+    let put = ok(
+        &a17,
+        "jennydb_put",
+        json!({ "nodes": [
+            { "kind": "fact", "content": "f(0) = 1" },
+            { "kind": "lemma", "content": "f is never 0", "derived_from": ["$0"] },
+            { "kind": "result", "content": "g = 1/f is defined everywhere", "derived_from": ["$1"] },
+        ]}),
+    )
+    .await;
+    let ids: Vec<String> = put["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| id_of(&n["id"]))
+        .collect();
+    let (fact, lemma, result) = (&ids[0], &ids[1], &ids[2]);
+
+    // Another agent finds a counterexample and links it to the lemma.
+    ok(&b9, "jennydb_branch", json!({ "task": "check" })).await;
+    let counter = id_of(
+        &ok(
+            &b9,
+            "jennydb_put",
+            json!({ "nodes": [{ "kind": "fact", "content": "f(2) = 0" }] }),
+        )
+        .await["nodes"][0]["id"],
+    );
+    let link = ok(
+        &b9,
+        "jennydb_link",
+        json!({ "from": &counter[..12], "to": &lemma[..12], "relation": "contradicts", "note": "f(2) = 0, so the lemma is false" }),
+    )
+    .await;
+    assert_eq!(link["link"]["deduped"], false);
+    assert_eq!(link["link"]["from"], json!(counter));
+    assert_eq!(link["link"]["to"], json!(lemma));
+    let again = ok(
+        &b9,
+        "jennydb_link",
+        json!({ "from": counter, "to": lemma, "relation": "contradicts", "note": "f(2) = 0, so the lemma is false" }),
+    )
+    .await;
+    assert_eq!(
+        again["link"]["deduped"], true,
+        "the same link is stored once"
+    );
+    assert_eq!(again["link"]["id"], link["link"]["id"]);
+
+    // What depends on the lemma, judged on a17's branch.
+    let impact = ok(
+        &a17,
+        "jennydb_impact",
+        json!({ "node_id": &lemma[..12], "ref": mine }),
+    )
+    .await;
+    assert_eq!(impact["total"], 2);
+    assert_eq!(impact["node"]["id"], json!(lemma));
+    assert_eq!(impact["node"]["written_by"][0]["agent"], "a17");
+    let dependents = impact["dependents"].as_array().unwrap();
+    assert_eq!(dependents.len(), 1);
+    assert_eq!(dependents[0]["id"], json!(result));
+    assert_eq!(dependents[0]["on_ref"], true);
+    let links = impact["links"].as_array().unwrap();
+    assert_eq!(links.len(), 1);
+    assert_eq!(links[0]["relation"], "contradicts");
+    assert_eq!(links[0]["from"], json!(counter));
+    assert_eq!(links[0]["on_ref"], false, "the link is on b9's branch only");
+    assert_eq!(links[0]["written_by"][0]["agent"], "b9");
+    assert_eq!(links[0]["note"], "f(2) = 0, so the lemma is false");
+    snapshot!("mcp_impact", impact);
+
+    // From the fact, two levels down; one level stops at the lemma.
+    let from_fact = ok(
+        &a17,
+        "jennydb_impact",
+        json!({ "node_id": fact, "ref": mine }),
+    )
+    .await;
+    assert_eq!(from_fact["total"], 3);
+    let shallow = ok(
+        &a17,
+        "jennydb_impact",
+        json!({ "node_id": fact, "ref": mine, "depth": 1 }),
+    )
+    .await;
+    assert_eq!(shallow["total"], 1);
+    let limited = ok(
+        &a17,
+        "jennydb_impact",
+        json!({ "node_id": fact, "ref": mine, "limit": 1 }),
+    )
+    .await;
+    assert_eq!(
+        (len(&limited["dependents"]), limited["truncated"].clone()),
+        (1, json!(true))
+    );
+    let none = ok(&a17, "jennydb_impact", json!({ "node_id": result })).await;
+    assert_eq!(none["total"], 0);
+    assert!(
+        none["note"]
+            .as_str()
+            .unwrap()
+            .starts_with("Nothing is derived")
+    );
+
+    // Links are facts: listed by kind, retracted like any other.
+    let listed = ok(
+        &b9,
+        "jennydb_query",
+        json!({ "ref": "agents/b9/check", "kind": "link", "fields": ["id", "attrs", "derived_from"] }),
+    )
+    .await;
+    assert_eq!(
+        listed["items"][0]["attrs"],
+        json!({ "relation": "contradicts" })
+    );
+    assert_eq!(listed["items"][0]["derived_from"], json!([counter, lemma]));
+
+    // Mistakes are explained.
+    let (code, hint) = fails(
+        &b9,
+        "jennydb_link",
+        json!({ "from": lemma, "to": lemma, "relation": "supports" }),
+    )
+    .await;
+    assert_eq!(code, "INVALID_ARGUMENT");
+    assert!(hint.contains("to"), "{hint}");
+    let (code, _) = fails(
+        &b9,
+        "jennydb_link",
+        json!({ "from": counter, "to": lemma, "relation": "Contradicts!" }),
+    )
+    .await;
+    assert_eq!(code, "INVALID_ARGUMENT");
+    let (is_error, envelope) = call(
+        &b9,
+        "jennydb_link",
+        json!({ "from": counter, "to": "deadbeefdeadbeef", "relation": "supports" }),
+    )
+    .await;
+    assert!(is_error);
+    assert_eq!(envelope["error"]["code"], "NODE_NOT_FOUND");
+    assert!(
+        envelope["error"]["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("to: "),
+        "{envelope}"
+    );
+    a17.cancel().await.unwrap();
+    b9.cancel().await.unwrap();
+}
+
+/// SPEC A.16: an agent limited by access rules sees what it may do, and a refusal says
+/// which names would work.
+#[tokio::test]
+async fn agents_see_their_access_rules() {
+    let Some(mut db) = TestDb::create().await else {
+        return;
+    };
+    let owner = db.conn_string(None);
+    cli(owner.as_str(), &["init"]);
+    let role = db
+        .create_login_role("jdb_ruled", "IN ROLE jennydb_agent")
+        .await;
+    cli(
+        owner.as_str(),
+        &["access", "grant", &role, "branch", "teams/a/*"],
+    );
+    cli(
+        owner.as_str(),
+        &["access", "grant", &role, "merge", "teams/a/main"],
+    );
+    let agent = start(
+        Some(&db.conn_string(Some(&role))),
+        Some("a17"),
+        "Test Client",
+    )
+    .await;
+
+    let status = ok(&agent, "jennydb_status", json!({})).await;
+    assert_eq!(
+        status["access"],
+        json!({ "branch": ["teams/a/*"], "merge": ["teams/a/main"] })
+    );
+    // The usual agents/<agent>/<task> is not covered: the hint says what is.
+    let (code, hint) = fails(&agent, "jennydb_branch", json!({ "task": "lemma" })).await;
+    assert_eq!(code, "PERMISSION_DENIED");
+    assert!(hint.contains("teams/a/*"), "{hint}");
+    assert!(hint.contains("full name"), "{hint}");
+    let made = ok(&agent, "jennydb_branch", json!({ "name": "teams/a/lemma" })).await;
+    assert_eq!(made["branch"], "teams/a/lemma");
+    ok(
+        &agent,
+        "jennydb_put",
+        json!({ "nodes": [{ "kind": "note", "content": "x" }] }),
+    )
+    .await;
+    let (code, hint) = fails(&agent, "jennydb_merge", json!({ "wait_seconds": 0 })).await;
+    assert_eq!(code, "PERMISSION_DENIED");
+    assert!(hint.contains("teams/a/main"), "{hint}");
+    agent.cancel().await.unwrap();
+}
+
+/// SPEC A.21: correcting a fact the way the instructions say leaves nothing that still
+/// looks current, in listings, in the impact of the wrong fact, or when it is read.
+#[tokio::test]
+async fn corrected_facts_do_not_look_current() {
+    let Some(db) = TestDb::create().await else {
+        return;
+    };
+    let url = db.conn_string(None);
+    cli(&url, &["init"]);
+    let a = start(Some(&url), Some("a17"), "Test Client").await;
+    let mine = ok(&a, "jennydb_branch", json!({ "task": "fix" })).await["branch"].clone();
+    let put = |nodes: Value| ok(&a, "jennydb_put", json!({ "nodes": nodes }));
+    let first = put(json!([
+        { "kind": "finding", "content": "61 - 44 = 27" },
+        { "kind": "summary", "content": "about 27", "attrs": { "stage": "draft" }, "path": "roof/summary", "derived_from": ["$0"] },
+    ]))
+    .await;
+    let (wrong, old) = (
+        id_of(&first["nodes"][0]["id"]),
+        id_of(&first["nodes"][1]["id"]),
+    );
+
+    let read = ok(&a, "jennydb_read", json!({ "node_id": wrong, "ref": mine })).await;
+    assert_eq!(read["withdrawn"], Value::Null, "nothing to say yet: {read}");
+    assert_eq!(read["note"], Value::Null);
+
+    let second = put(json!([
+        { "kind": "finding", "content": "61 - 44 = 17" },
+        { "kind": "summary", "content": "about 17", "path": "roof/summary", "derived_from": ["$0"] },
+    ]))
+    .await;
+    let right = id_of(&second["nodes"][0]["id"]);
+    ok(
+        &a,
+        "jennydb_link",
+        json!({ "from": right, "to": wrong, "relation": "supersedes" }),
+    )
+    .await;
+    ok(&a, "jennydb_retract", json!({ "node_ids": [wrong] })).await;
+
+    let impact = ok(
+        &a,
+        "jennydb_impact",
+        json!({ "node_id": wrong, "ref": mine }),
+    )
+    .await;
+    let dependent = &impact["dependents"][0];
+    assert_eq!(dependent["id"], json!(old));
+    assert_eq!(dependent["on_ref"], true);
+    assert_eq!(dependent["replaced"], true, "already corrected: {impact}");
+    assert_eq!(impact["links"][0]["replaced"], false);
+
+    let read = ok(&a, "jennydb_read", json!({ "node_id": wrong, "ref": mine })).await;
+    assert_eq!(read["withdrawn"], true);
+    assert_eq!(read["content"], "61 - 44 = 27", "history is kept");
+    assert!(read["note"].as_str().unwrap().contains("withdrawn"));
+    // A filter that only the old version matches says so.
+    let stale = ok(
+        &a,
+        "jennydb_query",
+        json!({ "ref": mine, "where": { "stage": "draft" } }),
+    )
+    .await;
+    assert_eq!(stale["total"], 0);
+    assert!(
+        stale["note"].as_str().unwrap().contains("include_replaced"),
+        "{stale}"
+    );
+    let read = ok(&a, "jennydb_read", json!({ "node_id": old, "ref": mine })).await;
+    assert_eq!(read["replaced"], true);
+    let read = ok(
+        &a,
+        "jennydb_read",
+        json!({ "paths": ["roof/summary"], "ref": mine }),
+    )
+    .await;
+    assert_eq!(read["items"][0]["content"], "about 17");
+    assert_eq!(read["items"][0]["replaced"], Value::Null);
+    a.cancel().await.unwrap();
     db.drop().await;
 }

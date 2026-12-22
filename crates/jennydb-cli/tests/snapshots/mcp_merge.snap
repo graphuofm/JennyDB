@@ -10,5 +10,5 @@ expression: value
   "source": "agents/a17/lemma-42",
   "into": "main",
   "ahead": 0,
-  "note": "Not finished yet. Check again with jennydb_merge_status, request_id 2, wait_seconds 60."
+  "note": "Not finished yet, with 0 other merge request(s) ahead in the queue. Check again with jennydb_merge_status, request_id 2, wait_seconds 60."
 }

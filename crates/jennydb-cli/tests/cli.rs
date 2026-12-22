@@ -59,7 +59,7 @@ fn version_needs_no_database() {
     let version = env!("CARGO_PKG_VERSION");
     assert_eq!(
         stdout(&out),
-        format!("jennydb {version}\nformat_version 1\nschema_versions 1-3\n")
+        format!("jennydb {version}\nformat_version 1\nschema_versions 1-6\n")
     );
 
     let out = jennydb(None, &["version", "--json"]);
@@ -68,7 +68,7 @@ fn version_needs_no_database() {
         envelope(&out),
         serde_json::json!({
             "ok": true,
-            "data": { "version": version, "format_version": 1, "schema_versions": { "min": 1, "max": 3 } }
+            "data": { "version": version, "format_version": 1, "schema_versions": { "min": 1, "max": 6 } }
         })
     );
 }
@@ -152,14 +152,14 @@ async fn init_and_doctor() {
         envelope(&out),
         serde_json::json!({
             "ok": true,
-            "data": { "applied": [1, 2, 3], "schema_versions": [1, 2, 3], "root_commit": ROOT_ID, "roles": true }
+            "data": { "applied": [1, 2, 3, 4, 5, 6], "schema_versions": [1, 2, 3, 4, 5, 6], "root_commit": ROOT_ID, "roles": true }
         })
     );
     let out = jennydb(Some(&url), &["init"]);
     assert_eq!(out.status.code(), Some(0));
     assert_eq!(
         stdout(&out),
-        "Already up to date (schema migrations [1, 2, 3]).\nRoot commit a90fb768fac0, protected branch 'main'.\n"
+        "Already up to date (schema migrations [1, 2, 3, 4, 5, 6]).\nRoot commit a90fb768fac0, protected branch 'main'.\n"
     );
 
     // After init: healthy, exit code 0.
@@ -198,14 +198,14 @@ async fn init_no_roles_warns() {
 
     let out = jennydb(Some(&url), &["init", "--no-roles"]);
     assert_eq!(out.status.code(), Some(0));
-    assert!(stdout(&out).starts_with("Applied schema migrations [1, 3].\n"));
+    assert!(stdout(&out).starts_with("Applied schema migrations [1, 3, 4, 5, 6].\n"));
     assert!(stdout(&out).contains("warning: roles are not installed"));
 
     let out = jennydb(Some(&url), &["init", "--no-roles", "--json"]);
     assert_eq!(
         envelope(&out)["data"],
         serde_json::json!({
-            "applied": [], "schema_versions": [1, 3], "root_commit": ROOT_ID, "roles": false
+            "applied": [], "schema_versions": [1, 3, 4, 5, 6], "root_commit": ROOT_ID, "roles": false
         })
     );
 

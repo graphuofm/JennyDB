@@ -87,7 +87,7 @@ expression: value
                 "type": "string"
               },
               "attrs": {
-                "description": "Small searchable attributes, like {\"topic\": \"lemma-42\", \"step\": 3}. jennydb_query can filter on them.",
+                "description": "Small searchable attributes, like {\"paper\": \"C5\", \"step\": 3}. Use the keys that related facts already have, so that one jennydb_query filter finds them all.",
                 "type": "object",
                 "additionalProperties": true
               },
@@ -190,7 +190,7 @@ expression: value
         "where": {
           "type": "object",
           "additionalProperties": true,
-          "description": "Only facts whose attrs contain these values, like {\"topic\": \"lemma-42\"}."
+          "description": "Only facts whose attrs contain all of these keys and values. There are no standard keys: each writer chooses their own. So list the facts without where first, and filter on keys and values you see in their attrs."
         },
         "path_prefix": {
           "type": "string",
@@ -249,7 +249,7 @@ expression: value
         },
         "ref": {
           "type": "string",
-          "description": "With path: the branch, tag or commit id on which to look the path up. Defaults to \"main\". (\"branch\" is accepted too.)"
+          "description": "The branch, tag or commit id on which to look the path up, and on which to say whether the fact has been withdrawn or replaced. Defaults to \"main\". (\"branch\" is accepted too.)"
         },
         "path": {
           "type": "string",
@@ -368,6 +368,102 @@ expression: value
           "maximum": 50,
           "minimum": 0,
           "description": "How many levels of sources to follow. Defaults to 5, at most 50."
+        }
+      },
+      "required": [
+        "node_id"
+      ]
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "jennydb_link",
+    "description": "Record how one fact relates to another, like one contradicting, supporting or superseding it. The link is saved on your branch like a fact.",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "agent": {
+          "type": "string",
+          "description": "Optional: your own short name, like \"A3\", when several agents share this connection (for example the subagents of one session). Then pass it in every call: you get your own branch prefix and default branch, and history names you."
+        },
+        "branch": {
+          "type": "string",
+          "description": "The branch to write to. Defaults to your default branch (see jennydb_branch)."
+        },
+        "from": {
+          "type": "string",
+          "description": "The id of the fact the link starts at: a full id or a prefix of at least 8 characters. In \"A contradicts B\", this is A."
+        },
+        "to": {
+          "type": "string",
+          "description": "The id of the fact the link points to. In \"A contradicts B\", this is B."
+        },
+        "relation": {
+          "type": "string",
+          "description": "How from relates to to: \"supports\", \"contradicts\", \"supersedes\", \"refines\", \"duplicates\" or \"cites\", or another word of lowercase letters, digits, '.', '_' and '-'."
+        },
+        "note": {
+          "type": "string",
+          "description": "Optional: why, in a sentence or two. Kept with the link."
+        },
+        "message": {
+          "type": "string",
+          "description": "A one-line description of this commit."
+        },
+        "idempotency_key": {
+          "type": "string",
+          "description": "Any unique string. Retrying the same call with the same key returns the first result instead of committing twice."
+        }
+      },
+      "required": [
+        "from",
+        "to",
+        "relation"
+      ]
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "jennydb_impact",
+    "description": "List what depends on a fact: everything derived from it, directly or indirectly, and the links to it, with who wrote each. Use it when a fact turns out wrong.",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "agent": {
+          "type": "string",
+          "description": "Your own short name, as in jennydb_put. Accepted here so that every call can carry it; reading does not depend on it."
+        },
+        "node_id": {
+          "type": "string",
+          "description": "The id of the fact: a full id or a prefix of at least 8 characters."
+        },
+        "ref": {
+          "type": "string",
+          "description": "The branch, tag or commit id on which to say whether each result is current (on_ref true and replaced false; replaced means a newer version has taken its path). Defaults to \"main\". Results from every branch are listed. (\"branch\" is accepted too.)"
+        },
+        "depth": {
+          "type": "integer",
+          "maximum": 50,
+          "minimum": 1,
+          "description": "How many levels of derivation to follow. Defaults to 5, at most 50."
+        },
+        "limit": {
+          "type": "integer",
+          "maximum": 200,
+          "minimum": 1,
+          "description": "How many results to list, nearest first. Defaults to 50, at most 200."
         }
       },
       "required": [

@@ -34,6 +34,21 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "functions",
         sql: include_str!("../../../migrations/0003_functions.sql"),
     },
+    Migration {
+        version: 4,
+        name: "impact",
+        sql: include_str!("../../../migrations/0004_impact.sql"),
+    },
+    Migration {
+        version: 5,
+        name: "access",
+        sql: include_str!("../../../migrations/0005_access.sql"),
+    },
+    Migration {
+        version: 6,
+        name: "ancestors_plan",
+        sql: include_str!("../../../migrations/0006_ancestors_plan.sql"),
+    },
 ];
 
 /// The roles migration. It needs CREATEROLE, so `init --no-roles` leaves it out and a
@@ -41,7 +56,11 @@ pub const MIGRATIONS: &[Migration] = &[
 pub const ROLES_MIGRATION: i32 = 2;
 /// The oldest and newest schema versions this build can work with.
 pub const SCHEMA_VERSION_MIN: i32 = 1;
-pub const SCHEMA_VERSION_MAX: i32 = 3;
+pub const SCHEMA_VERSION_MAX: i32 = 6;
+/// Migrations after this one only add functions that new features use. A database
+/// without them still works for everything else, so upgrading the client does not stop
+/// agents before an admin has run `jennydb init`; the new features say what is missing.
+pub const REQUIRED_VERSION_MAX: i32 = 3;
 
 const MAIN: &str = "main";
 
@@ -76,6 +95,15 @@ impl SchemaStatus {
         !self.applied.is_empty()
     }
 
+    /// Migrations this build has that the database does not, the roles one aside.
+    pub fn pending(&self) -> Vec<i32> {
+        MIGRATIONS
+            .iter()
+            .map(|m| m.version)
+            .filter(|v| *v != ROLES_MIGRATION && !self.applied.contains(v))
+            .collect()
+    }
+
     pub fn has_roles(&self) -> bool {
         self.applied.contains(&ROLES_MIGRATION)
     }
@@ -92,10 +120,12 @@ impl SchemaStatus {
                 SCHEMA_VERSION_MAX,
             ));
         }
-        // Every migration except the optional roles one must be present.
-        let missing = MIGRATIONS
-            .iter()
-            .any(|m| m.version != ROLES_MIGRATION && !self.applied.contains(&m.version));
+        // Every required migration except the optional roles one must be present.
+        let missing = MIGRATIONS.iter().any(|m| {
+            m.version != ROLES_MIGRATION
+                && m.version <= REQUIRED_VERSION_MAX
+                && !self.applied.contains(&m.version)
+        });
         if missing {
             return Err(schema_mismatch(
                 newest,
@@ -374,11 +404,16 @@ mod tests {
         assert!(status(&[1, 2, 3]).check().is_ok());
         assert!(!status(&[1, 3]).has_roles());
         assert!(status(&[1, 2, 3]).has_roles());
-        let e = status(&[1, 2, 3, 4]).check().unwrap_err();
+        // Migration 4 only adds functions: without it the database still works.
+        assert!(status(&[1, 2, 3]).check().is_ok());
+        assert_eq!(status(&[1, 2, 3]).pending(), vec![4, 5, 6]);
+        assert!(status(&[1, 2, 3, 4, 5, 6]).pending().is_empty());
+        assert!(status(&[1, 2, 3, 4]).check().is_ok());
+        let e = status(&[1, 2, 3, 4, 5, 6, 7]).check().unwrap_err();
         assert_eq!(e.code, ErrorCode::SchemaMismatch);
         assert!(
             e.hint
-                .starts_with("Database is at version 4, this client supports 1")
+                .starts_with("Database is at version 7, this client supports 1")
         );
         // A required migration is missing: an older installation, upgraded by `init`.
         for older in [&[1][..], &[1, 2], &[2]] {

@@ -147,6 +147,40 @@ enum Command {
         #[arg(long, default_value_t = 5)]
         depth: u32,
     },
+    /// Record how one node relates to another, like `jennydb link work A B --relation
+    /// contradicts`: a link node, committed to the branch.
+    Link {
+        /// The branch to commit to.
+        branch: String,
+        /// The node the link starts at ("A" in "A contradicts B").
+        from: String,
+        /// The node the link points to.
+        to: String,
+        /// supports, contradicts, supersedes, refines, duplicates, cites, or another word.
+        #[arg(long)]
+        relation: String,
+        /// Why, in a sentence or two.
+        #[arg(long)]
+        note: Option<String>,
+        #[arg(short, long)]
+        message: Option<String>,
+    },
+    /// List what depends on a node: everything derived from it and the links to it, with
+    /// who wrote each. on_ref says whether REF shows it, and
+    /// replaced whether it is only an old version of a path there.
+    Impact {
+        node: String,
+        #[arg(long = "ref", value_name = "REF", default_value = "main")]
+        reference: String,
+        #[arg(long, default_value_t = 5)]
+        depth: u32,
+        #[arg(long, default_value_t = 100)]
+        limit: usize,
+    },
+    /// Who may create which branches and merge into which targets, and who each
+    /// database role is.
+    #[command(subcommand)]
+    Access(AccessCommand),
     /// Request, check or run a merge.
     #[command(subcommand)]
     Merge(MergeCommand),
@@ -202,6 +236,56 @@ enum Command {
     /// Claude Code hooks that record which agent did what, without the agents' help.
     #[command(subcommand)]
     Hook(HookCommand),
+}
+
+#[derive(Subcommand)]
+enum AccessCommand {
+    /// List the access rules and who each database role is.
+    List {
+        /// Include revoked rules.
+        #[arg(long)]
+        all: bool,
+    },
+    /// Let members of a database role create branches (`branch`) or ask for merges into
+    /// targets (`merge`) whose names PATTERN covers: '*', a name, or a prefix like
+    /// 'teams/a/*'. Once any rule exists for an action, only rules allow it. Admins only.
+    Grant {
+        /// A database role, often a team's group role; 'public' for everyone.
+        role: String,
+        #[arg(value_parser = ["branch", "merge"])]
+        action: String,
+        pattern: String,
+        /// Why, kept with the rule.
+        #[arg(long)]
+        note: Option<String>,
+    },
+    /// Revoke a rule by its id. The rule is kept in the list, marked revoked. Admins only.
+    Revoke { id: i64 },
+    /// Whether a role may do an action on a name, under the current rules.
+    Check {
+        role: String,
+        #[arg(value_parser = ["branch", "merge"])]
+        action: String,
+        name: String,
+    },
+    /// Say who a database role is; shown wherever the role appears as an author.
+    /// Admins only.
+    Describe {
+        role: String,
+        /// A display name, like "Jiacheng Ding" or "Nightly literature agent".
+        #[arg(long)]
+        name: String,
+        #[arg(long, default_value = "person", value_parser = ["person", "agent", "service"])]
+        kind: String,
+        /// How to reach whoever is behind it.
+        #[arg(long)]
+        contact: Option<String>,
+        /// The role answerable for this one, usually a person's.
+        #[arg(long)]
+        responsible: Option<String>,
+    },
+    /// Forget who a role is. Admins only.
+    Forget { role: String },
 }
 
 #[derive(Subcommand)]
@@ -926,10 +1010,11 @@ async fn run(cli: &Cli) -> Result<Output, Error> {
                 path_prefix: path_prefix.as_deref(),
                 exclude_replaced: *current,
             };
-            let page = s
+            let listing = s
                 .store
-                .nodes(reference, &filter, *limit, cursor.as_deref())
+                .listing(reference, &filter, *limit, cursor.as_deref())
                 .await?;
+            let (page, total) = (listing.page, listing.total);
             let mut lines: Vec<String> = page
                 .items
                 .iter()
@@ -949,7 +1034,6 @@ async fn run(cli: &Cli) -> Result<Output, Error> {
                     )
                 })
                 .collect();
-            let total = s.store.count_nodes(reference, &filter).await?;
             if let Some(next) = &page.next_cursor {
                 lines.push(format!("{total} in all; more: --cursor {next}"));
             }
@@ -1133,6 +1217,259 @@ async fn run(cli: &Cli) -> Result<Output, Error> {
                 }));
             }
             Ok(Output::new(json!({ "tree": items }), lines.join("\n")))
+        }
+        Command::Link {
+            branch,
+            from,
+            to,
+            relation,
+            note,
+            message,
+        } => {
+            let s = Session::open(cli).await?;
+            jennydb_core::link::check_relation(relation)?;
+            let (from, to) = (
+                s.store.resolve_node(from).await?,
+                s.store.resolve_node(to).await?,
+            );
+            let node = jennydb_core::prepare_link(from, to, relation, note.as_deref())?;
+            let message = message
+                .clone()
+                .unwrap_or_else(|| format!("{} {relation} {}", from.short(), to.short()));
+            let mut out =
+                write_and_commit(&s, branch, std::slice::from_ref(&node), &[], Some(&message))
+                    .await?;
+            out.data["link"] = json!({
+                "id": node.id.to_hex(),
+                "relation": relation,
+                "from": from.to_hex(),
+                "to": to.to_hex(),
+            });
+            Ok(out)
+        }
+        Command::Impact {
+            node,
+            reference,
+            depth,
+            limit,
+        } => {
+            let s = Session::open(cli).await?;
+            let id = s.store.resolve_node(node).await?;
+            let impact = s
+                .store
+                .impact(reference, &id, (*depth).max(1), (*limit).max(1))
+                .await?;
+            let mut ids: Vec<ObjectId> = impact.items.iter().map(|i| i.info.id).collect();
+            ids.push(id);
+            let attestations = s.store.attestations(&ids).await?;
+            let runs = hook::run_branches(
+                &s.store,
+                &attestations
+                    .iter()
+                    .map(|a| a.agent.clone())
+                    .collect::<Vec<_>>(),
+            )
+            .await;
+            let authors = |id: &ObjectId| -> String {
+                let names: Vec<&str> = attestations
+                    .iter()
+                    .filter(|a| a.node_id == *id)
+                    .map(|a| a.agent.as_str())
+                    .collect();
+                if names.is_empty() {
+                    String::new()
+                } else {
+                    format!("  by {}", names.join(", "))
+                }
+            };
+            let line = |info: &jennydb_store::NodeInfo| -> String {
+                let preview: String = info
+                    .preview
+                    .as_deref()
+                    .unwrap_or("")
+                    .chars()
+                    .take(60)
+                    .collect();
+                preview.replace('\n', " ")
+            };
+            let mut lines = vec![format!(
+                "{} {} {}{}",
+                short(&impact.node.id),
+                impact.node.kind,
+                line(&impact.node),
+                authors(&impact.node.id)
+            )];
+            for item in &impact.items {
+                let indent = "  ".repeat(item.depth as usize);
+                let gone = if item.replaced {
+                    format!(" (replaced on {reference})")
+                } else if item.on_ref {
+                    String::new()
+                } else {
+                    format!(" (not on {reference})")
+                };
+                let what = match &item.link {
+                    Some(l) => format!("link {} {} {}", short(&l.from), l.relation, short(&l.to)),
+                    None => item.info.kind.clone(),
+                };
+                lines.push(format!(
+                    "{indent}{} {what} {}{gone}{}",
+                    short(&item.info.id),
+                    line(&item.info),
+                    authors(&item.info.id)
+                ));
+            }
+            if (impact.items.len() as u64) < impact.total {
+                lines.push(format!(
+                    "... {} more; raise --limit",
+                    impact.total - impact.items.len() as u64
+                ));
+            }
+            if impact.total == 0 {
+                lines.push("Nothing is derived from this node or linked to it.".to_owned());
+            }
+            let data = render::impact(&impact, reference, &attestations, &runs, |p| p.to_owned());
+            Ok(Output::new(data, lines.join("\n")))
+        }
+        Command::Access(cmd) => {
+            let s = Session::open(cli).await?;
+            let rule_json = |r: &jennydb_store::AccessRule| {
+                json!({
+                    "id": r.id,
+                    "role": r.grantee,
+                    "action": r.action,
+                    "pattern": r.pattern,
+                    "note": r.note,
+                    "granted_by": r.granted_by,
+                    "granted_at": render::rfc3339(r.granted_at_ms),
+                    "revoked_by": r.revoked_by,
+                    "revoked_at": r.revoked_at_ms.map(render::rfc3339),
+                })
+            };
+            let rule_line = |r: &jennydb_store::AccessRule| {
+                let revoked = r
+                    .revoked_by
+                    .as_ref()
+                    .map_or(String::new(), |by| format!("  (revoked by {by})"));
+                format!(
+                    "{:>4}  {:<20} {:<6} {}{}",
+                    r.id, r.grantee, r.action, r.pattern, revoked
+                )
+            };
+            let principal_json = |p: &jennydb_store::Principal| {
+                json!({
+                    "role": p.role,
+                    "name": p.display_name,
+                    "kind": p.kind,
+                    "contact": p.contact,
+                    "responsible": p.responsible,
+                    "updated_by": p.updated_by,
+                    "updated_at": render::rfc3339(p.updated_at_ms),
+                })
+            };
+            let principal_line = |p: &jennydb_store::Principal| {
+                let responsible = p
+                    .responsible
+                    .as_ref()
+                    .map_or(String::new(), |r| format!(", answerable: {r}"));
+                format!(
+                    "{:<20} {} ({}{responsible})",
+                    p.role, p.display_name, p.kind
+                )
+            };
+            match cmd {
+                AccessCommand::List { all } => {
+                    let rules = s.store.access_rules(*all).await?;
+                    let principals = s.store.principals().await?;
+                    let mut text = String::from("Access rules:");
+                    if rules.is_empty() {
+                        text.push_str(
+                            "\n  none: every agent may create any branch and ask for any merge",
+                        );
+                    }
+                    for r in &rules {
+                        text.push_str(&format!("\n  {}", rule_line(r)));
+                    }
+                    for action in jennydb_store::access::ACTIONS {
+                        let limited = rules
+                            .iter()
+                            .any(|r| r.action == action && r.revoked_at_ms.is_none());
+                        if !rules.is_empty() && !limited {
+                            text.push_str(&format!("\n  ({action}: no rule, so not limited)"));
+                        }
+                    }
+                    text.push_str("\nPrincipals:");
+                    if principals.is_empty() {
+                        text.push_str("\n  none (jennydb access describe ROLE --name ...)");
+                    }
+                    for p in &principals {
+                        text.push_str(&format!("\n  {}", principal_line(p)));
+                    }
+                    Ok(Output::new(
+                        json!({
+                            "rules": rules.iter().map(rule_json).collect::<Vec<_>>(),
+                            "principals": principals.iter().map(principal_json).collect::<Vec<_>>(),
+                        }),
+                        text,
+                    ))
+                }
+                AccessCommand::Grant {
+                    role,
+                    action,
+                    pattern,
+                    note,
+                } => {
+                    let rule = s
+                        .store
+                        .grant_access(role, action, pattern, note.as_deref())
+                        .await?;
+                    Ok(Output::new(
+                        rule_json(&rule),
+                        format!("Granted rule {}: {role} may {action} {pattern}", rule.id),
+                    ))
+                }
+                AccessCommand::Revoke { id } => {
+                    let rule = s.store.revoke_access(*id).await?;
+                    Ok(Output::new(
+                        rule_json(&rule),
+                        format!("Revoked rule {}: {}", rule.id, rule_line(&rule).trim()),
+                    ))
+                }
+                AccessCommand::Check { role, action, name } => {
+                    let allowed = s.store.allowed(role, action, name).await?;
+                    Ok(Output::new(
+                        json!({ "role": role, "action": action, "name": name, "allowed": allowed }),
+                        format!(
+                            "{role} {} {action} {name}",
+                            if allowed { "may" } else { "may not" }
+                        ),
+                    ))
+                }
+                AccessCommand::Describe {
+                    role,
+                    name,
+                    kind,
+                    contact,
+                    responsible,
+                } => {
+                    let p = s
+                        .store
+                        .set_principal(role, name, kind, contact.as_deref(), responsible.as_deref())
+                        .await?;
+                    Ok(Output::new(principal_json(&p), principal_line(&p)))
+                }
+                AccessCommand::Forget { role } => {
+                    let removed = s.store.remove_principal(role).await?;
+                    Ok(Output::new(
+                        json!({ "role": role, "removed": removed }),
+                        if removed {
+                            format!("Forgot who {role} is.")
+                        } else {
+                            format!("Nothing was recorded about {role}.")
+                        },
+                    ))
+                }
+            }
         }
         Command::Merge(cmd) => {
             let s = Session::open(cli).await?;
@@ -1456,7 +1793,20 @@ async fn run(cli: &Cli) -> Result<Output, Error> {
             let stats = s.store.stats().await?;
             let db_user = s.store.whoami().await?;
             let (claims, claims_total) = s.store.leases(50).await?;
+            let access = s.store.my_access().await?;
             let mut claim_lines = String::new();
+            for (action, patterns) in [("branch", &access.branch), ("merge", &access.merge)] {
+                if let Some(patterns) = patterns {
+                    claim_lines.push_str(&format!(
+                        "\nmay {action:<6}{}",
+                        if patterns.is_empty() {
+                            "nothing".to_owned()
+                        } else {
+                            patterns.join(", ")
+                        }
+                    ));
+                }
+            }
             for l in &claims {
                 claim_lines.push_str(&format!(
                     "\nclaim     {}  {}  until {}",
@@ -1473,6 +1823,7 @@ async fn run(cli: &Cli) -> Result<Output, Error> {
                         .map(|l| json!({ "key": l.key, "holder": l.holder, "expires_at": l.expires_at }))
                         .collect::<Vec<_>>(),
                     "claims_total": claims_total,
+                    "access": { "branch": access.branch, "merge": access.merge },
                     "agent": s.who.agent,
                     "model": s.who.model,
                     "db_user": db_user,

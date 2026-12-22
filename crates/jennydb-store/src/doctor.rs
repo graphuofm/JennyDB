@@ -186,11 +186,11 @@ impl Store {
                     "JennyDB needs Postgres 15 or newer. Upgrade the server.",
                 )
             }
-            15..=18 => ok("postgres_version", format!("Postgres {version}.")),
+            15..=19 => ok("postgres_version", format!("Postgres {version}.")),
             _ => warn(
                 "postgres_version",
                 format!(
-                    "Postgres {version} is newer than the versions JennyDB is tested with (15-18)."
+                    "Postgres {version} is newer than the versions JennyDB is tested with (15-19)."
                 ),
                 "It will probably work. Check for a newer JennyDB release.",
             ),
@@ -240,6 +240,15 @@ impl Store {
             });
         }
         match status.check() {
+            Ok(()) if !status.pending().is_empty() => checks.push(warn(
+                "schema",
+                format!(
+                    "Schema migrations {:?} are applied; {:?} are not yet, so the features that need them are off.",
+                    status.applied,
+                    status.pending()
+                ),
+                "Run `jennydb init` as the owner of the jennydb schema. It only adds functions.",
+            )),
             Ok(()) => checks.push(ok(
                 "schema",
                 format!("Schema migrations {:?} are applied.", status.applied),

@@ -7,7 +7,7 @@
 //!
 //! Nothing here can write a protected branch, delete a branch or collect garbage.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::{BuildHasher, Hasher};
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
@@ -17,7 +17,7 @@ use base64::Engine;
 use jennydb_core::json::Json;
 use jennydb_core::{Error, ErrorCode, NodeInput, ObjectId, prepare_node};
 use jennydb_merge::{Gate, Outcome};
-use jennydb_store::{CommitRequest, Identity, NodeFilter, NodeInfo, Store};
+use jennydb_store::{CommitRequest, Identity, NodeFilter, NodeInfo, Standing, Store};
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, Implementation, JsonObject,
     ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool,
@@ -43,6 +43,7 @@ Workflow:
 3. Call jennydb_branch once to get your own branch. Never write to main directly.
 4. Save results with jennydb_put. Put the ids of the facts you used in derived_from.
 5. When a piece of work is done, call jennydb_merge to submit your branch into main.
+If a fact turns out wrong: save the correction, link it to the wrong fact with jennydb_link (relation supersedes), withdraw the wrong fact with jennydb_retract, and correct what depends on it (jennydb_impact lists that). A link alone does not hide the wrong fact.
 All writes are safe to retry. On any error, follow error.hint.";
 
 /// SPEC 9.4: the limits of one `jennydb_put`.
@@ -62,6 +63,9 @@ const DEFAULT_DIFF_LIMIT: u32 = 50;
 const MAX_DIFF_LIMIT: u32 = 500;
 const DEFAULT_DEPTH: u32 = 5;
 const MAX_DEPTH: u32 = 50;
+/// `jennydb_impact`: how many dependents and links it lists.
+const DEFAULT_IMPACT_LIMIT: u32 = 50;
+const MAX_IMPACT_LIMIT: u32 = 200;
 /// The longest a tool call may take.
 const CALL_TIMEOUT: Duration = Duration::from_secs(300);
 /// The most entries `jennydb_why` returns.
@@ -99,6 +103,11 @@ const QUERY_FIELDS: [&str; 11] = [
     "created_at",
     "paths",
 ];
+/// How many facts, newest first, an empty filtered `jennydb_query` looks at to say which
+/// kinds and attribute keys are in use.
+const IN_USE_SAMPLE: usize = 100;
+/// The most kinds, and the most attribute keys, it then lists.
+const MAX_IN_USE: usize = 30;
 /// The stored preview is this long.
 const MAX_PREVIEW_CHARS: usize = 500;
 /// Said when tools no longer pick a branch for a call that names none.
@@ -168,8 +177,8 @@ struct PutNode {
     /// The media type of the content, like "text/markdown". Defaults to "text/plain"
     /// for strings and "application/json" for objects and arrays.
     content_type: Option<String>,
-    /// Small searchable attributes, like {"topic": "lemma-42", "step": 3}.
-    /// jennydb_query can filter on them.
+    /// Small searchable attributes, like {"paper": "C5", "step": 3}. Use the keys that
+    /// related facts already have, so that one jennydb_query filter finds them all.
     attrs: Option<Map<String, Value>>,
     /// The ids of the facts this one is based on, as returned by jennydb_query or by
     /// an earlier jennydb_put: full ids or prefixes of at least 8 characters. For a
@@ -207,7 +216,9 @@ struct QueryArgs {
     reference: Option<String>,
     /// Only facts of this kind, like "claim".
     kind: Option<String>,
-    /// Only facts whose attrs contain these values, like {"topic": "lemma-42"}.
+    /// Only facts whose attrs contain all of these keys and values. There are no
+    /// standard keys: each writer chooses their own. So list the facts without where
+    /// first, and filter on keys and values you see in their attrs.
     #[serde(rename = "where")]
     where_attrs: Option<Map<String, Value>>,
     /// Only facts that a path starting with this points at, like "chunni/C5/". Each
@@ -239,8 +250,9 @@ struct ReadArgs {
     /// The id of the fact to read: a full id or a prefix of at least 8 characters.
     /// Give either node_id or path.
     node_id: Option<String>,
-    /// With path: the branch, tag or commit id on which to look the path up. Defaults
-    /// to "main". ("branch" is accepted too.)
+    /// The branch, tag or commit id on which to look the path up, and on which to say
+    /// whether the fact has been withdrawn or replaced. Defaults to "main". ("branch"
+    /// is accepted too.)
     #[serde(rename = "ref", alias = "branch")]
     reference: Option<String>,
     /// A named path like "plan/current", instead of node_id.
@@ -298,6 +310,55 @@ struct WhyArgs {
     /// How many levels of sources to follow. Defaults to 5, at most 50.
     #[schemars(range(min = 0, max = 50))]
     depth: Option<u32>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct LinkArgs {
+    /// Optional: your own short name, like "A3", when several agents share this
+    /// connection (for example the subagents of one session). Then pass it in every
+    /// call: you get your own branch prefix and default branch, and history names you.
+    agent: Option<String>,
+    /// The branch to write to. Defaults to your default branch (see jennydb_branch).
+    branch: Option<String>,
+    /// The id of the fact the link starts at: a full id or a prefix of at least 8
+    /// characters. In "A contradicts B", this is A.
+    from: String,
+    /// The id of the fact the link points to. In "A contradicts B", this is B.
+    to: String,
+    /// How from relates to to: "supports", "contradicts", "supersedes", "refines",
+    /// "duplicates" or "cites", or another word of lowercase letters, digits, '.', '_'
+    /// and '-'.
+    relation: String,
+    /// Optional: why, in a sentence or two. Kept with the link.
+    note: Option<String>,
+    /// A one-line description of this commit.
+    message: Option<String>,
+    /// Any unique string. Retrying the same call with the same key returns the first
+    /// result instead of committing twice.
+    idempotency_key: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct ImpactArgs {
+    /// Your own short name, as in jennydb_put. Accepted here so that every call can
+    /// carry it; reading does not depend on it.
+    agent: Option<String>,
+    /// The id of the fact: a full id or a prefix of at least 8 characters.
+    node_id: String,
+    /// The branch, tag or commit id on which to say whether each result is current
+    /// (on_ref true and replaced false; replaced means a newer version has taken its
+    /// path). Defaults to "main". Results from every branch are listed. ("branch"
+    /// is accepted too.)
+    #[serde(rename = "ref", alias = "branch")]
+    reference: Option<String>,
+    /// How many levels of derivation to follow. Defaults to 5, at most 50.
+    #[schemars(range(min = 1, max = 50))]
+    depth: Option<u32>,
+    /// How many results to list, nearest first. Defaults to 50, at most 200.
+    #[schemars(range(min = 1, max = 200))]
+    limit: Option<u32>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -404,7 +465,7 @@ fn schema_of<T: JsonSchema>() -> Arc<JsonObject> {
     Arc::new(object)
 }
 
-/// The twelve tools. The descriptions are SPEC 9.3, word for word.
+/// The fourteen tools. The descriptions are SPEC 9.3, word for word.
 pub fn tools() -> Vec<Tool> {
     fn tool<T: JsonSchema>(name: &'static str, description: &'static str, writes: bool) -> Tool {
         // Hints for clients that ask before running tools: nothing here destroys data,
@@ -456,6 +517,16 @@ pub fn tools() -> Vec<Tool> {
         tool::<WhyArgs>(
             "jennydb_why",
             "Explain where a fact came from: the facts it was derived from, and which agent and model produced each.",
+            false,
+        ),
+        tool::<LinkArgs>(
+            "jennydb_link",
+            "Record how one fact relates to another, like one contradicting, supporting or superseding it. The link is saved on your branch like a fact.",
+            true,
+        ),
+        tool::<ImpactArgs>(
+            "jennydb_impact",
+            "List what depends on a fact: everything derived from it, directly or indirectly, and the links to it, with who wrote each. Use it when a fact turns out wrong.",
             false,
         ),
         tool::<MergeArgs>(
@@ -650,6 +721,11 @@ fn too_large(what: impl std::fmt::Display) -> Error {
     )
 }
 
+/// An error about one argument, saying which.
+fn in_field(field: &str, e: Error) -> Error {
+    Error::new(e.code, format!("{field}: {}", e.message), e.hint)
+}
+
 /// An error about one entry of `nodes`, saying which.
 fn at_node(index: usize, e: Error) -> Error {
     Error::new(e.code, format!("nodes[{index}]: {}", e.message), e.hint)
@@ -761,6 +837,16 @@ impl Server {
     /// The name was made from the agent's own name, and someone else has it. Omitting
     /// the name, which is what the usual hint suggests, is what just failed.
     fn taken(e: Error, name: &str) -> Error {
+        if e.code == ErrorCode::PermissionDenied && e.message.contains("may not create branch") {
+            return Error::new(
+                e.code,
+                e.message,
+                format!(
+                    "{} Give jennydb_branch a full name that a rule covers.",
+                    e.hint
+                ),
+            );
+        }
         if e.code != ErrorCode::RefExists {
             return e;
         }
@@ -888,6 +974,16 @@ impl Server {
                 who(&args.agent)?;
                 self.why(args).await
             }
+            "jennydb_link" => {
+                let args = parse::<LinkArgs>(arguments)?;
+                let who = who(&args.agent)?;
+                self.link(args, &who).await
+            }
+            "jennydb_impact" => {
+                let args = parse::<ImpactArgs>(arguments)?;
+                who(&args.agent)?;
+                self.impact(args).await
+            }
             "jennydb_merge" => {
                 let args = parse::<MergeArgs>(arguments)?;
                 let who = who(&args.agent)?;
@@ -927,6 +1023,9 @@ impl Server {
         // Who holds what: with agents sharing one name, the holder's claim id tells
         // the claims apart.
         let (claims, claims_total) = ready.store.leases(MAX_STATUS_CLAIMS).await?;
+        // SPEC A.16: what the access rules let this database role do; null when not
+        // limited.
+        let access = ready.store.my_access().await?;
         let mut result = json!({
             "agent": who.agent,
             "model": who.model,
@@ -940,6 +1039,7 @@ impl Server {
                 .map(|l| json!({ "key": l.key, "holder": l.holder, "expires_at": l.expires_at }))
                 .collect::<Vec<_>>(),
             "claims_total": claims_total,
+            "access": { "branch": access.branch, "merge": access.merge },
         });
         if default_branch.is_null() {
             result["note"] = json!(NO_DEFAULT_NOTE);
@@ -1218,14 +1318,13 @@ impl Server {
             exclude_replaced: !args.include_replaced.unwrap_or(false),
         };
         let limit = args.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
-        let page = ready
+        let listing = ready
             .store
-            .nodes(reference, &filter, limit as usize, args.cursor.as_deref())
+            .listing(reference, &filter, limit as usize, args.cursor.as_deref())
             .await?;
-        let total = ready.store.count_nodes(reference, &filter).await?;
-        let ids: Vec<ObjectId> = page.items.iter().map(|n| n.id).collect();
+        let (page, total) = (listing.page, listing.total);
         let mut paths: HashMap<ObjectId, Vec<String>> = HashMap::new();
-        for (path, id) in ready.store.paths_of(reference, &ids).await? {
+        for (path, id) in listing.paths {
             paths.entry(id).or_default().push(path);
         }
         let items: Vec<Value> = page
@@ -1247,11 +1346,102 @@ impl Server {
                 item
             })
             .collect();
-        Ok(json!({
+        let mut result = json!({
             "items": items,
             "next_cursor": page.next_cursor,
             "total": total,
-        }))
+        });
+        let filtered =
+            filter.kind.is_some() || filter.where_attrs.is_some() || filter.path_prefix.is_some();
+        if total == 0 && filtered {
+            Self::explain_empty(ready, reference, &filter, &mut result).await?;
+        }
+        Ok(result)
+    }
+
+    /// SPEC A.18: an empty answer to a filtered query reads like "nothing is known",
+    /// when often only the filter was a guess. Say how many facts there are without the
+    /// filters, and which kinds and attribute keys they use.
+    async fn explain_empty(
+        ready: &Ready,
+        reference: &str,
+        filter: &NodeFilter<'_>,
+        result: &mut Value,
+    ) -> Result<(), Error> {
+        if filter.exclude_replaced {
+            let old = NodeFilter {
+                exclude_replaced: false,
+                ..filter.clone()
+            };
+            let old = ready.store.count_nodes(reference, &old).await?;
+            if old > 0 {
+                result["note"] = json!(format!(
+                    "No current fact on {reference} matches these filters, but {old} replaced version(s) do: facts whose path was since written again or deleted. Set include_replaced to true to list them."
+                ));
+                return Ok(());
+            }
+        }
+        let all = NodeFilter {
+            exclude_replaced: filter.exclude_replaced,
+            ..NodeFilter::default()
+        };
+        let newest = ready
+            .store
+            .listing(reference, &all, IN_USE_SAMPLE, None)
+            .await?;
+        let total = newest.total;
+        if total == 0 {
+            result["note"] = json!(format!("There are no current facts on {reference}."));
+            return Ok(());
+        }
+        // The values of the keys that were asked for: the key may be right and only the
+        // value a guess.
+        let asked: Map<String, Value> = filter
+            .where_attrs
+            .and_then(|w| serde_json::from_str(w).ok())
+            .unwrap_or_default();
+        let mut values: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+        let mut kinds = BTreeSet::new();
+        let mut attr_keys: BTreeSet<String> = BTreeSet::new();
+        for n in &newest.page.items {
+            kinds.insert(n.kind.clone());
+            if let Ok(Value::Object(attrs)) = serde_json::from_str(&n.attrs) {
+                for (key, value) in attrs {
+                    if asked.contains_key(&key) {
+                        let value = match value {
+                            Value::String(s) => json!(shorten(&s, 64)),
+                            Value::Array(_) | Value::Object(_) => continue,
+                            other => other,
+                        };
+                        let seen = values.entry(shorten(&key, 64)).or_default();
+                        if seen.len() < MAX_IN_USE && !seen.contains(&value) {
+                            seen.push(value);
+                        }
+                    }
+                    attr_keys.insert(key);
+                }
+            }
+        }
+        let list = |names: BTreeSet<String>| -> Vec<String> {
+            names
+                .into_iter()
+                .take(MAX_IN_USE)
+                .map(|name| shorten(&name, 64))
+                .collect()
+        };
+        // Names chosen by other writers: kept as data, out of the note.
+        result["in_use"] = json!({ "kinds": list(kinds), "attr_keys": list(attr_keys) });
+        if !values.is_empty() {
+            result["in_use"]["attr_values"] = json!(values);
+        }
+        if filter.path_prefix.is_some() {
+            let paths = newest.paths.into_iter().map(|p| p.0).collect();
+            result["in_use"]["paths"] = json!(list(paths));
+        }
+        result["note"] = json!(format!(
+            "No fact on {reference} matches these filters, but without them there are {total}. Do not conclude that nothing is known: query again without the filters, or with what in_use lists (taken from the newest facts)."
+        ));
+        Ok(())
     }
 
     async fn read(&self, args: ReadArgs) -> Result<Value, Error> {
@@ -1282,11 +1472,22 @@ impl Server {
         let ready = self.ready().await?;
         let reference = args.reference.as_deref().unwrap_or("main");
         if let Some(paths) = paths {
+            let mut found = Vec::with_capacity(paths.len());
+            for path in paths {
+                found.push((path, Self::at_path(ready, reference, path).await));
+            }
+            let ids: Vec<ObjectId> = found
+                .iter()
+                .filter_map(|(_, id)| id.as_ref().ok().copied())
+                .collect();
+            let standing = ready.store.standing(reference, &ids).await?;
             let mut items = Vec::with_capacity(paths.len());
             let mut budget = MAX_READ_BYTES;
-            for path in paths {
-                let read = match Self::at_path(ready, reference, path).await {
-                    Ok(id) => Self::read_one(ready, &id, full, max_chars, &mut budget).await,
+            for (path, id) in found {
+                let read = match id {
+                    Ok(id) => Self::read_one(ready, &id, full, max_chars, &mut budget)
+                        .await
+                        .map(|item| with_standing(item, reference, standing.get(&id))),
                     Err(e) => Err(e),
                 };
                 let mut item = read.unwrap_or_else(|e| json!({ "error": crate::error_json(&e) }));
@@ -1300,8 +1501,10 @@ impl Server {
             (None, Some(path)) => Self::at_path(ready, reference, path).await?,
             (None, None) => unreachable!("checked above"),
         };
+        let standing = ready.store.standing(reference, &[id]).await?;
         let mut budget = MAX_READ_BYTES;
-        Self::read_one(ready, &id, full, max_chars, &mut budget).await
+        let item = Self::read_one(ready, &id, full, max_chars, &mut budget).await?;
+        Ok(with_standing(item, reference, standing.get(&id)))
     }
 
     /// The fact a path points at, or `NODE_NOT_FOUND` naming the paths that look close.
@@ -1518,6 +1721,93 @@ impl Server {
         Ok(json!({ "tree": items, "truncated": truncated }))
     }
 
+    async fn link(&self, args: LinkArgs, who: &Identity) -> Result<Value, Error> {
+        jennydb_core::link::check_relation(&args.relation)?;
+        let ready = self.ready().await?;
+        let from = ready
+            .store
+            .resolve_node(&args.from)
+            .await
+            .map_err(|e| in_field("from", e))?;
+        let to = ready
+            .store
+            .resolve_node(&args.to)
+            .await
+            .map_err(|e| in_field("to", e))?;
+        let made = jennydb_core::prepare_link(from, to, &args.relation, args.note.as_deref())?;
+        let branch = self
+            .branch_or_default(ready, who, args.branch, "jennydb_link")
+            .await?;
+        ready.store.check_committable(&branch).await?;
+        let report = ready.store.write_nodes(std::slice::from_ref(&made)).await?;
+        let message = args
+            .message
+            .unwrap_or_else(|| format!("{} {} {}", from.short(), args.relation, to.short()));
+        let commit = ready
+            .store
+            .commit(
+                who,
+                &CommitRequest {
+                    branch: &branch,
+                    adds: &[made.id],
+                    message: Some(&message),
+                    idempotency_key: args.idempotency_key.as_deref(),
+                    ..Default::default()
+                },
+            )
+            .await?;
+        Ok(json!({
+            "commit": commit.id.to_hex(),
+            "branch": branch,
+            "link": {
+                "id": made.id.to_hex(),
+                "short_id": made.id.short(),
+                "relation": args.relation,
+                "from": from.to_hex(),
+                "to": to.to_hex(),
+                "deduped": !report.new_node_ids.contains(&made.id),
+            },
+        }))
+    }
+
+    async fn impact(&self, args: ImpactArgs) -> Result<Value, Error> {
+        let ready = self.ready().await?;
+        let id = ready.store.resolve_node(&args.node_id).await?;
+        let reference = args
+            .reference
+            .as_deref()
+            .map(str::trim)
+            .filter(|r| !r.is_empty())
+            .unwrap_or("main");
+        let depth = args.depth.unwrap_or(DEFAULT_DEPTH).clamp(1, MAX_DEPTH);
+        let limit = args
+            .limit
+            .unwrap_or(DEFAULT_IMPACT_LIMIT)
+            .clamp(1, MAX_IMPACT_LIMIT);
+        let impact = ready
+            .store
+            .impact(reference, &id, depth, limit as usize)
+            .await?;
+        let mut ids: Vec<ObjectId> = impact.items.iter().map(|i| i.info.id).collect();
+        ids.push(id);
+        let attestations = ready.store.attestations(&ids).await?;
+        let runs = crate::hook::run_branches(
+            &ready.store,
+            &attestations
+                .iter()
+                .map(|a| a.agent.clone())
+                .collect::<Vec<_>>(),
+        )
+        .await;
+        let mut result = render::impact(&impact, reference, &attestations, &runs, |p| {
+            shorten(p, SHORT_PREVIEW_CHARS)
+        });
+        if impact.total == 0 {
+            result["note"] = json!("Nothing is derived from this fact or linked to it.");
+        }
+        Ok(result)
+    }
+
     async fn merge(&self, args: MergeArgs, who: &Identity) -> Result<Value, Error> {
         let ready = self.ready().await?;
         let source = match args.source.filter(|s| !s.trim().is_empty()) {
@@ -1637,12 +1927,26 @@ impl Server {
                 Some(holder) => ready.store.release(&args.key, &holder).await?,
                 None => false,
             };
-            return Ok(json!({
+            // Nothing was released: say who holds the key, if anyone does.
+            let held = if released {
+                None
+            } else {
+                ready.store.lease(&args.key).await?
+            };
+            let mut result = json!({
                 "claimed": false,
                 "released": released,
-                "holder": null,
-                "expires_at": null,
-            }));
+                "holder": held.as_ref().map(|l| l.holder.clone()),
+                "expires_at": held.as_ref().map(|l| l.expires_at.clone()),
+            });
+            if !released {
+                result["note"] = json!(if held.is_some() {
+                    "Nothing was released: this claim is not yours, or the claim_id is not the one you were given."
+                } else {
+                    "Nothing was released: nobody holds this key."
+                });
+            }
+            return Ok(result);
         }
         let ttl = args.ttl_seconds.unwrap_or(DEFAULT_TTL_SECONDS);
         let id = claim_id.unwrap_or_else(|| random(8));
@@ -1681,6 +1985,32 @@ fn holder_agent(holder: &str) -> &str {
     holder.rsplit_once('#').map_or(holder, |(agent, _)| agent)
 }
 
+/// Marks a fact that was read but no longer stands on `reference`: its content alone
+/// looks like any other fact's (SPEC A.21).
+fn with_standing(mut item: Value, reference: &str, standing: Option<&Standing>) -> Value {
+    let reference = shorten(reference, 80);
+    let note = match standing {
+        Some(s) if s.retracted => {
+            item["withdrawn"] = json!(true);
+            format!(
+                "This fact has been withdrawn on {reference}. Do not build on it; jennydb_impact lists the links that say why, if any."
+            )
+        }
+        Some(s) if s.replaced => {
+            item["replaced"] = json!(true);
+            format!(
+                "This is an old version on {reference}: the path that named it points at a newer fact."
+            )
+        }
+        _ => return item,
+    };
+    item["note"] = match item["note"].as_str() {
+        Some(earlier) => json!(format!("{note} {earlier}")),
+        None => json!(note),
+    };
+    item
+}
+
 /// A merge request as a tool reports it, with a note on anything the agent must act on.
 fn merge_report(report: &jennydb_merge::RequestReport) -> Value {
     let r = &report.request;
@@ -1705,8 +2035,11 @@ fn merge_report(report: &jennydb_merge::RequestReport) -> Value {
         }
         "queued" | "running" => {
             value["ahead"] = json!(report.ahead);
+            let queue = report.ahead.map_or(String::new(), |n| {
+                format!(", with {n} other merge request(s) ahead in the queue")
+            });
             let mut note = format!(
-                "Not finished yet. Check again with jennydb_merge_status, request_id {}, wait_seconds 60.",
+                "Not finished yet{queue}. Check again with jennydb_merge_status, request_id {}, wait_seconds 60.",
                 r.id
             );
             if r.status == "queued" && report.waited_seconds >= STALLED_QUEUE_SECONDS {
@@ -2156,9 +2489,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn twelve_tools_with_described_fields() {
+    fn fourteen_tools_with_described_fields() {
         let tools = tools();
-        assert_eq!(tools.len(), 12);
+        assert_eq!(tools.len(), 14);
         for tool in &tools {
             assert!(tool.name.starts_with("jennydb_"));
             assert_eq!(

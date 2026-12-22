@@ -92,6 +92,8 @@ pub(crate) struct ConnSpec {
     pub config: tokio_postgres::Config,
     pub tls: TlsMode,
     pub root_cert: Option<PathBuf>,
+    /// `JENNYDB_PASSWORD_COMMAND`: prints the password, for short-lived tokens.
+    pub password_command: Option<String>,
 }
 
 impl ConnSpec {
@@ -156,6 +158,7 @@ impl ConnSpec {
             config,
             tls,
             root_cert,
+            password_command: None,
         })
     }
 }
@@ -444,6 +447,165 @@ fn tls_config(tls: TlsMode, root_cert: Option<&PathBuf>) -> Result<ClientConfig>
     Ok(config)
 }
 
+/// The environment variable that names a command printing the password.
+pub const PASSWORD_COMMAND_VAR: &str = "JENNYDB_PASSWORD_COMMAND";
+/// A password from the command is reused for new connections for this long. Cloud IAM
+/// tokens last 15 minutes (Amazon RDS) or longer (Azure, Google Cloud).
+/// SPEC-GAP: not configurable; short enough for every provider named in SPEC A.17.
+const PASSWORD_REUSE: Duration = Duration::from_secs(300);
+/// The longest the command may take.
+const PASSWORD_COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// `JENNYDB_PASSWORD_COMMAND` (SPEC A.17): a shell command that prints the password,
+/// run for new connections, so that short-lived tokens from a company's identity
+/// provider work: `aws rds generate-db-auth-token ...`, `az account get-access-token
+/// --resource-type oss-rdbms --query accessToken -o tsv`, `gcloud sql generate-login-token`.
+/// What it prints is never shown anywhere.
+pub struct PasswordCommand {
+    command: String,
+    last: std::sync::Mutex<Option<(String, std::time::Instant)>>,
+}
+
+impl PasswordCommand {
+    pub fn new(command: String) -> PasswordCommand {
+        PasswordCommand {
+            command,
+            last: std::sync::Mutex::new(None),
+        }
+    }
+
+    /// The password: the last one if it is recent, otherwise a new one from the
+    /// command. When the command fails and an older password exists, that one is used
+    /// (Postgres then says whether it is still good) and the failure goes to stderr.
+    pub async fn fresh(&self) -> Result<String> {
+        let last = self.last.lock().map(|l| l.clone()).unwrap_or(None);
+        if let Some((password, at)) = &last
+            && at.elapsed() < PASSWORD_REUSE
+        {
+            return Ok(password.clone());
+        }
+        match self.run().await {
+            Ok(password) => {
+                if let Ok(mut l) = self.last.lock() {
+                    *l = Some((password.clone(), std::time::Instant::now()));
+                }
+                Ok(password)
+            }
+            Err(e) => match last {
+                Some((password, _)) => {
+                    eprintln!("jennydb: {} {}", e.message, e.hint);
+                    Ok(password)
+                }
+                None => Err(e),
+            },
+        }
+    }
+
+    async fn run(&self) -> Result<String> {
+        let failed = |detail: String| {
+            Error::new(
+                jennydb_core::ErrorCode::ConnectionFailed,
+                format!("{PASSWORD_COMMAND_VAR} failed: {detail}."),
+                format!(
+                    "Run the command yourself to see why. It must print the password or token, \
+                     and nothing else, on standard output. Unset {PASSWORD_COMMAND_VAR} to use \
+                     the password in the connection string."
+                ),
+            )
+        };
+        #[cfg(windows)]
+        let mut command = {
+            let mut c = tokio::process::Command::new("cmd");
+            c.arg("/C").arg(&self.command);
+            c
+        };
+        #[cfg(not(windows))]
+        let mut command = {
+            let mut c = tokio::process::Command::new("sh");
+            c.arg("-c").arg(&self.command);
+            c
+        };
+        command
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
+        let output = tokio::time::timeout(PASSWORD_COMMAND_TIMEOUT, command.output())
+            .await
+            .map_err(|_| {
+                failed(format!(
+                    "it did not finish within {PASSWORD_COMMAND_TIMEOUT:?}"
+                ))
+            })?
+            .map_err(|e| failed(format!("it could not be started ({e})")))?;
+        if !output.status.success() {
+            // Its error output, not its standard output: that is where a token would be.
+            let why = String::from_utf8_lossy(&output.stderr)
+                .lines()
+                .map(str::trim)
+                .find(|l| !l.is_empty())
+                .map(|l| l.chars().take(200).collect::<String>())
+                .unwrap_or_default();
+            return Err(failed(format!(
+                "it exited with {}{}",
+                output.status,
+                if why.is_empty() {
+                    String::new()
+                } else {
+                    format!(": {why}")
+                }
+            )));
+        }
+        let password = String::from_utf8(output.stdout)
+            .map_err(|_| failed("it printed something that is not text".to_owned()))?;
+        let password = password.trim_end_matches(['\r', '\n']).to_owned();
+        if password.is_empty() {
+            return Err(failed("it printed nothing".to_owned()));
+        }
+        Ok(password)
+    }
+}
+
+/// Connects with a password from a [`PasswordCommand`].
+struct CommandConnect {
+    tls: MakeRustlsConnect,
+    password: Arc<PasswordCommand>,
+}
+
+impl deadpool_postgres::Connect for CommandConnect {
+    fn connect(
+        &self,
+        pg_config: &tokio_postgres::Config,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = std::result::Result<
+                        (tokio_postgres::Client, tokio::task::JoinHandle<()>),
+                        tokio_postgres::Error,
+                    >,
+                > + Send
+                + '_,
+        >,
+    > {
+        let mut config = pg_config.clone();
+        let tls = self.tls.clone();
+        Box::pin(async move {
+            match self.password.fresh().await {
+                Ok(password) => {
+                    config.password(password);
+                }
+                // Without a password Postgres refuses with its own clear error.
+                Err(e) => eprintln!("jennydb: {} {}", e.message, e.hint),
+            }
+            let (client, connection) = config.connect(tls).await?;
+            let task = tokio::spawn(async move {
+                let _ = connection.await;
+            });
+            Ok((client, task))
+        })
+    }
+}
+
 /// A pool of connections to one JennyDB database. Cheap to clone; safe to share.
 #[derive(Clone)]
 pub struct Store {
@@ -456,8 +618,15 @@ impl Store {
     /// Connects to the database named by a Postgres connection string and checks that
     /// it is reachable. Does not require the schema to exist; see [`Store::init`] and
     /// [`Store::ensure_ready`].
+    ///
+    /// When `JENNYDB_PASSWORD_COMMAND` is set, the password comes from that command
+    /// instead (see [`PasswordCommand`]).
     pub async fn connect(conn: &str) -> Result<Store> {
-        Store::connect_spec(ConnSpec::parse(conn)?).await
+        let mut spec = ConnSpec::parse(conn)?;
+        spec.password_command = std::env::var(PASSWORD_COMMAND_VAR)
+            .ok()
+            .filter(|c| !c.trim().is_empty());
+        Store::connect_spec(spec).await
     }
 
     pub(crate) async fn connect_spec(spec: ConnSpec) -> Result<Store> {
@@ -479,13 +648,25 @@ impl Store {
         } else {
             addrs.iter().all(|a| a.is_loopback())
         };
-        let manager = Manager::from_config(
-            spec.config,
-            connector,
-            ManagerConfig {
-                recycling_method: RecyclingMethod::Fast,
-            },
-        );
+        let manager_config = ManagerConfig {
+            recycling_method: RecyclingMethod::Fast,
+        };
+        let manager = match spec.password_command {
+            None => Manager::from_config(spec.config, connector, manager_config),
+            Some(command) => {
+                let password = Arc::new(PasswordCommand::new(command));
+                // Now, so that a command that does not work says so at once and clearly.
+                password.fresh().await?;
+                Manager::from_connect(
+                    spec.config,
+                    CommandConnect {
+                        tls: connector,
+                        password,
+                    },
+                    manager_config,
+                )
+            }
+        };
         let pool = Pool::builder(manager)
             .max_size(POOL_SIZE)
             .runtime(deadpool_postgres::Runtime::Tokio1)

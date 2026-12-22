@@ -38,7 +38,7 @@ print(db.stats().dedup_ratio)
 ```
 
 - **Postgres is the only dependency.** No extensions, no superuser, no extra services,
-  so it fits managed Postgres such as Amazon RDS. Postgres 15 to 18.
+  so it fits managed Postgres such as Amazon RDS. Postgres 15 to 19.
 - **Built for agents.** A small set of git-like verbs over MCP, structured output,
   errors that say what to do next, writes that are safe to retry.
 - **Light.** One binary (CLI and MCP server) and a Python SDK, both on a Rust core.
@@ -52,9 +52,9 @@ not yet run in production anywhere.
 |---|---|
 | Releases | [GitHub Releases](https://github.com/graphuofm/JennyDB/releases): a static Linux binary and Python wheels. The Python package is also on [PyPI](https://pypi.org/project/jennydb/), and the format library `jennydb-core` on [crates.io](https://crates.io/crates/jennydb-core). Changes are listed in [CHANGELOG.md](CHANGELOG.md). |
 | Object format | Format version 1, fixed by the test vectors in `testdata/vectors/`. Ids written by 0.1 stay valid. |
-| Database schema | Migrations `0001` to `0003` are released. Later versions only add migrations, and `jennydb init` applies them. |
+| Database schema | Migrations `0001` to `0006` are released. Later versions only add migrations, and `jennydb init` applies them. |
 | Permissions | Hardened and attacked by independent reviewers, see [docs/security.md](docs/security.md). |
-| Tested on | Linux, with Postgres 15, 16, 17 and 18 in CI. Not yet tested on Amazon RDS or behind a connection pooler. |
+| Tested on | Linux, with Postgres 15, 16, 17, 18 and 19 in CI. Also through PgBouncer in transaction mode. Not yet tested on Amazon RDS. |
 | Platforms | Linux x86_64 and arm64 are what JennyDB is built and tested for. It also builds on macOS, on a best-effort basis. |
 | License | [Functional Source License 1.1](LICENSE.md): free to use, modify and run inside your company; not to be resold as a competing product. See [License](#license). |
 
@@ -147,8 +147,8 @@ claude mcp add --transport stdio jennydb \
   -- uvx jennydb mcp
 ```
 
-The database must have been set up once with `jennydb init`. The agent gets twelve
-tools and a ten-line description of the workflow:
+The database must have been set up once with `jennydb init`. The agent gets fourteen
+tools and a short description of the workflow:
 
 | Tool | What it does |
 |---|---|
@@ -161,6 +161,8 @@ tools and a ten-line description of the workflow:
 | `jennydb_retract` | withdraw facts; history is kept |
 | `jennydb_log`, `jennydb_diff` | history of a branch; what differs between two |
 | `jennydb_why` | where a fact came from, and which agent and model produced each step |
+| `jennydb_link` | record how one fact relates to another: contradicts, supports, supersedes, ... |
+| `jennydb_impact` | what depends on a fact, and who wrote it: for when a fact turns out wrong |
 | `jennydb_merge`, `jennydb_merge_status` | submit a branch into `main`; follow the request |
 
 An agent that names no branch writes to `agents/<agent>/<date>`. `JENNYDB_AGENT` is
@@ -244,10 +246,42 @@ private certificate authority, add `sslrootcert=/path/to/ca.pem` (for Amazon RDS
 RDS certificate bundle). Prefer the environment variable over `--url`: command-line
 arguments are visible to other users of the machine.
 
+**Company sign-in instead of passwords.** When the database accepts tokens from your
+identity provider, set `JENNYDB_PASSWORD_COMMAND` to a command that prints one. It runs
+for new connections (its answer is reused for five minutes), and what it prints is
+never shown:
+
+```sh
+# Amazon RDS / Aurora with IAM database authentication
+export JENNYDB_PASSWORD_COMMAND='aws rds generate-db-auth-token --hostname db.example.com --port 5432 --username alice'
+# Azure Database for PostgreSQL with Microsoft Entra ID
+export JENNYDB_PASSWORD_COMMAND='az account get-access-token --resource-type oss-rdbms --query accessToken -o tsv'
+# Google Cloud SQL with IAM database authentication
+export JENNYDB_PASSWORD_COMMAND='gcloud sql generate-login-token'
+```
+
+Then each person and each service connects as itself, the database records it as the
+author of what it writes, and access is granted and withdrawn where the company
+already manages it. These providers require TLS: use `sslmode=verify-full`.
+
 On a single machine or a shared server, a Unix socket needs no password and no TLS:
 `postgresql://user@/research?host=/var/run/postgresql` (the directory of the
 socket; add `&port=5433` for another port). Keep that directory readable only by the
 users who should reach the database.
+
+**Behind PgBouncer.** JennyDB works with `pool_mode = transaction` when:
+
+- `max_prepared_statements` is above 0, for example 200. This needs PgBouncer 1.21 or
+  newer. Without it most calls fail with an error that says so, and a statement can even
+  run in place of another client's: do not use transaction mode that way.
+- PgBouncer is 1.26.2 or newer, or a distribution package with its security fixes. In
+  older versions, transaction mode can let one database user run SQL as another
+  (CVE-2026-145683), and JennyDB's permissions rest on who the database user is.
+- Each login role has its own lock timeout, `ALTER ROLE agent_a1 SET lock_timeout =
+  '120s'`: the one JennyDB sets per connection does not reliably survive this mode.
+
+`pool_mode = session` needs none of the three. Other poolers, such as Amazon RDS Proxy,
+have not been tested.
 
 **The MCP server on another machine.** When the database is reachable only from a
 server, run `jennydb mcp` there over ssh. The client starts ssh, and ssh starts the
@@ -266,6 +300,37 @@ then fails with "Connection closed". The ssh options and the server's own ping e
 30 seconds (`JENNYDB_MCP_KEEPALIVE_SECONDS`, `0` turns it off) keep it open. Run the
 database on a machine that experiments do not load to the limit: when that machine
 stops answering, every agent's writes stop with it.
+
+### Who may do what, and who is who
+
+Every agent and person connects with a database login of its own, a member of one of
+four roles: `jennydb_reader` reads, `jennydb_agent` writes its own branches,
+`jennydb_merger` (the merge worker) moves `main`, `jennydb_admin` manages. On top of
+that, access rules say who may create which branches and merge into which targets.
+The database enforces them, so no client and no agent can get around them:
+
+```sh
+jennydb access grant team_a branch 'teams/a/*'      # team A's members create branches there
+jennydb access grant public branch 'runs/*'          # everyone keeps run records
+jennydb access grant team_a merge  'teams/a/main'    # and submit only into their own main
+jennydb access list                                  # rules, and who each role is
+jennydb access revoke 3                              # kept in the list, marked revoked
+```
+
+Without rules nothing is limited. Once there is a rule for an action, only the rules
+allow it; admins and the owner of the schema are never limited. An agent sees its own
+rules in `jennydb_status`, and a refusal names the branch names it may use.
+
+Say who a login is, and every "who wrote this" shows it:
+
+```sh
+jennydb access describe lit_agent --name "Literature agent" --kind agent --responsible jding
+```
+
+Reading is granted per database, as Git grants it per repository: within one database,
+identical content is stored once for every branch that has it, so a branch cannot be
+hidden from a reader without hiding it from everyone. Keep work that some people must
+not read in its own database (one server holds many).
 
 ## More
 

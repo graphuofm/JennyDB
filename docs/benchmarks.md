@@ -1,7 +1,7 @@
 # Benchmarks
 
 Measured on 2026-12-08 with the tool in `crates/jennydb-bench`, on JennyDB 0.1.0
-before its first release. One machine, one run of each workload; these are not
+before its first release, unless a section says otherwise. One machine, one run of each workload; these are not
 averages over repeated runs, so read small differences as noise.
 
 | Goal | Target | Measured | |
@@ -132,6 +132,31 @@ jennydb-bench writers --writers 1000 --nodes 1000 --batch 100
 The latency is queueing: 1000 writers share one process and its pool of 8 connections,
 so each commit waits its turn. Separate processes, or a larger pool, trade that for
 more Postgres connections. Throughput is what the eight connections sustain.
+
+## Reading a long history
+
+Measured on 2026-12-22 on the same machine, Postgres 19 with default settings, warm
+cache, while other jobs were running: identical runs differed by up to two or three
+times. Each commit adds two facts; 70 % set a path and 5 % retract a fact. "Linear" is
+one line of commits; "merged" is branches of three commits merged one by one. Medians in
+milliseconds of one `jennydb_query` listing (20 facts, the total, and their paths).
+
+| Commits | Linear, before 0.1.4 | Linear, 0.1.4 | Merged, before 0.1.4 | Merged, 0.1.4 |
+|---|---|---|---|---|
+| 100 | 5–10 | 1.5–2.5 | 4–7 | 1.5–2.5 |
+| 1 000 | 195–235 | 4–7 | 48–60 | 4–6 |
+| 2 000 | 716–867 | 9 | 160–195 | 8 |
+| 2 600 | 1217–1488 | 10–12 | 35–42 | 8–14 |
+| 10 000 | 175–400 | 46–58 | 132–162 | 36–69 |
+| 50 000 | 1330–3787 | 382–976 | 1076–1633 | 302–429 |
+
+The cost still grows with the history of the branch that is read. It does not depend on
+how many other branches the database holds.
+
+```sh
+jennydb-bench history-load --shape linear --commits 2000
+jennydb-bench history-read h/1000 head
+```
 
 ## Time to the first commit
 

@@ -21,6 +21,7 @@ use jennydb_core::{Error, ErrorCode};
 /// | `3D000` | database does not exist | `CONNECTION_FAILED` |
 /// | `53300` | too many connections | `CONNECTION_FAILED` |
 /// | `57P01`–`57P03` | server shutting down or starting up | `CONNECTION_FAILED` |
+/// | `26000`, `42P05` | prepared statement missing, or already there | `CONNECTION_FAILED` (a pooler) |
 /// | `55P03`, `57014`, `40P01`, `40001` | lock timeout, cancelled, deadlock | `REF_CONFLICT` (retry) |
 /// | `22021`, `22003`, `22008` | text or number Postgres cannot store | `INVALID_ARGUMENT` |
 pub fn code_for_sqlstate(sqlstate: &str) -> Option<ErrorCode> {
@@ -28,6 +29,8 @@ pub fn code_for_sqlstate(sqlstate: &str) -> Option<ErrorCode> {
         "42501" => Some(ErrorCode::PermissionDenied),
         "3F000" | "42P01" => Some(ErrorCode::NotInitialized),
         "3D000" | "53300" | "57P01" | "57P02" | "57P03" => Some(ErrorCode::ConnectionFailed),
+        // See `pooler_loses_statements`.
+        "26000" | "42P05" => Some(ErrorCode::ConnectionFailed),
         // A lock was not granted in time, the statement was cancelled, or Postgres broke
         // a deadlock: someone else is in the way, and trying again is the answer.
         "55P03" | "57014" | "40P01" | "40001" => Some(ErrorCode::RefConflict),
@@ -51,6 +54,18 @@ pub fn connection_failed(detail: impl fmt::Display) -> Error {
         ErrorCode::ConnectionFailed,
         format!("Cannot connect to Postgres: {detail}."),
         "Check JENNYDB_URL and that the database is reachable.",
+    )
+}
+
+/// The server does not know a statement this client prepared, or already has one of that
+/// name. JennyDB never causes that itself: a connection pooler has moved the client to
+/// another server connection without carrying its prepared statements along (SPEC A.19).
+pub fn pooler_loses_statements(detail: impl fmt::Display) -> Error {
+    Error::new(
+        ErrorCode::ConnectionFailed,
+        format!("The connection pooler in front of Postgres loses prepared statements: {detail}."),
+        "In PgBouncer 1.21 or newer set max_prepared_statements = 200, or use \
+         pool_mode = session, or point JENNYDB_URL at Postgres itself.",
     )
 }
 
@@ -86,6 +101,18 @@ pub fn schema_mismatch(db_version: i32, min: i32, max: i32) -> Error {
     )
 }
 
+/// `SCHEMA_MISMATCH` for a feature whose migration the database does not have yet.
+pub fn needs_upgrade(feature: &str, version: i32) -> Error {
+    Error::new(
+        ErrorCode::SchemaMismatch,
+        format!(
+            "This database does not have schema migration {version} yet, which {feature} needs."
+        ),
+        "Ask the owner of the jennydb schema to run `jennydb init`; it adds the migration and \
+         changes no data. Everything else keeps working meanwhile.",
+    )
+}
+
 /// `INTERNAL`, with a reference id the user can quote when reporting it.
 pub fn internal(detail: impl fmt::Display) -> Error {
     let request_id = new_request_id();
@@ -110,6 +137,12 @@ fn new_request_id() -> String {
 /// Builds the error for a failure that came with a SQLSTATE.
 fn from_sqlstate(sqlstate: &str, message: &str) -> Error {
     match code_for_sqlstate(sqlstate) {
+        _ if matches!(sqlstate, "26000" | "42P05")
+            // Another client's statement of the same name, with other parameters.
+            || (sqlstate == "08P01" && message.starts_with("bind message supplies")) =>
+        {
+            pooler_loses_statements(message)
+        }
         Some(ErrorCode::PermissionDenied) => permission_denied(message),
         Some(ErrorCode::NotInitialized) => not_initialized(),
         Some(ErrorCode::ConnectionFailed) => connection_failed(message),
@@ -129,6 +162,17 @@ fn from_sqlstate(sqlstate: &str, message: &str) -> Error {
 /// Maps any error of the Postgres client.
 pub fn from_pg(e: &tokio_postgres::Error) -> Error {
     if let Some(db) = e.as_db_error() {
+        // A refusal that comes with its own hint (an access rule, SPEC A.16) says best
+        // what to do about it.
+        if let (Some(ErrorCode::PermissionDenied), Some(hint)) =
+            (code_for_sqlstate(db.code().code()), db.hint())
+        {
+            return Error::new(
+                ErrorCode::PermissionDenied,
+                format!("Permission denied: {}.", db.message()),
+                hint,
+            );
+        }
         return from_sqlstate(db.code().code(), db.message());
     }
     // No SQLSTATE: the failure happened on the client side. Mistakes in our own
@@ -188,6 +232,8 @@ mod tests {
             ("28P01", Some(ErrorCode::ConnectionFailed)),
             ("3D000", Some(ErrorCode::ConnectionFailed)),
             ("53300", Some(ErrorCode::ConnectionFailed)),
+            ("26000", Some(ErrorCode::ConnectionFailed)),
+            ("42P05", Some(ErrorCode::ConnectionFailed)),
             ("57P03", Some(ErrorCode::ConnectionFailed)),
             ("23505", None),
             ("40001", Some(ErrorCode::RefConflict)),
@@ -232,6 +278,11 @@ mod tests {
             from_sqlstate("28P01", "password authentication failed").code,
             ErrorCode::ConnectionFailed
         );
+        let e = from_sqlstate(
+            "08P01",
+            "bind message supplies 1 parameters, but prepared statement \"s7\" requires 2",
+        );
+        assert!(e.hint.contains("max_prepared_statements"), "{}", e.hint);
         let e = from_sqlstate("XX000", "boom");
         assert_eq!(e.code, ErrorCode::Internal);
         assert!(e.message.contains("SQLSTATE XX000"));

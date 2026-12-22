@@ -16,7 +16,8 @@ use std::sync::{Arc, Mutex};
 use jennydb_core::{Error, ErrorCode, NodeInput, ObjectId, PreparedNode, prepare_node};
 use jennydb_merge::{Gate, Policy, Verdict};
 use jennydb_store::{
-    CommitInfo, CommitRequest, Identity, InitOptions, Lease, NodeFilter, NodeInfo, RefInfo, Store,
+    AccessRule, CommitInfo, CommitRequest, Identity, InitOptions, Lease, NodeFilter, NodeInfo,
+    Principal, RefInfo, Store,
 };
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
@@ -109,6 +110,32 @@ fn request_json(r: &jennydb_merge::MergeRequest) -> Value {
         "result_commit": r.result_commit.map(|c| c.to_hex()),
         "error_code": r.error_code,
         "error_detail": r.error_detail,
+    })
+}
+
+fn rule_json(r: &AccessRule) -> Value {
+    json!({
+        "id": r.id,
+        "role": r.grantee,
+        "action": r.action,
+        "pattern": r.pattern,
+        "note": r.note,
+        "granted_by": r.granted_by,
+        "granted_at_ms": r.granted_at_ms,
+        "revoked_by": r.revoked_by,
+        "revoked_at_ms": r.revoked_at_ms,
+    })
+}
+
+fn principal_json(p: &Principal) -> Value {
+    json!({
+        "role": p.role,
+        "name": p.display_name,
+        "kind": p.kind,
+        "contact": p.contact,
+        "responsible": p.responsible,
+        "updated_by": p.updated_by,
+        "updated_at_ms": p.updated_at_ms,
     })
 }
 
@@ -383,6 +410,28 @@ impl Database {
         Ok(id)
     }
 
+    /// Prepares a link Node (SPEC A.15) and adds it to `buffer`. Returns its id.
+    #[pyo3(signature = (buffer, from, to, relation, note=None))]
+    fn link(
+        &self,
+        py: Python<'_>,
+        buffer: PyRef<'_, Buffer>,
+        from: String,
+        to: String,
+        relation: String,
+        note: Option<String>,
+    ) -> PyResult<String> {
+        let prepared = self.run(py, |db| async move {
+            jennydb_core::link::check_relation(&relation)?;
+            let from = node_id(&db.store, &from).await?;
+            let to = node_id(&db.store, &to).await?;
+            jennydb_core::prepare_link(from, to, &relation, note.as_deref())
+        })?;
+        let id = prepared.id.to_hex();
+        buffer.lock().push(prepared);
+        Ok(id)
+    }
+
     /// Resolves a Node id or prefix to the full id.
     fn resolve_node(&self, py: Python<'_>, id: String) -> PyResult<String> {
         self.run(py, |db| async move {
@@ -549,6 +598,53 @@ impl Database {
                     .map(|(node, level)| json!([node_json(node), level]))
                     .collect(),
             )
+            .to_string())
+        })
+    }
+
+    fn impact(
+        &self,
+        py: Python<'_>,
+        id: String,
+        reference: String,
+        depth: u32,
+        limit: usize,
+    ) -> PyResult<String> {
+        self.run(py, |db| async move {
+            let id = db.store.resolve_node(&id).await?;
+            let impact = db
+                .store
+                .impact(&reference, &id, depth.max(1), limit.max(1))
+                .await?;
+            let mut ids: Vec<ObjectId> = impact.items.iter().map(|i| i.info.id).collect();
+            ids.push(id);
+            let attestations = db.store.attestations(&ids).await?;
+            let authors = |id: &ObjectId| -> Vec<String> {
+                let mut names: Vec<String> = attestations
+                    .iter()
+                    .filter(|a| a.node_id == *id)
+                    .map(|a| a.agent.clone())
+                    .collect();
+                names.dedup();
+                names
+            };
+            Ok(json!({
+                "node": node_json(&impact.node),
+                "authors": authors(&impact.node.id),
+                "items": impact.items.iter().map(|i| json!({
+                    "node": node_json(&i.info),
+                    "depth": i.depth,
+                    "on_ref": i.on_ref,
+                    "replaced": i.replaced,
+                    "link": i.link.as_ref().map(|l| json!({
+                        "relation": l.relation,
+                        "from": l.from.to_hex(),
+                        "to": l.to.to_hex(),
+                    })),
+                    "authors": authors(&i.info.id),
+                })).collect::<Vec<_>>(),
+                "total": impact.total,
+            })
             .to_string())
         })
     }
@@ -727,6 +823,94 @@ impl Database {
                 .kv_set(&key, &value, expected_version, &db.who.agent)
                 .await
         })
+    }
+
+    // ---- access (SPEC A.16, A.20) ------------------------------------------------------
+
+    // SPEC-GAP: section 7.1 has no methods for access rules and principals. They are the
+    // store's methods under the store's names, and results have the fields that
+    // `jennydb access --json` prints.
+
+    fn access_rules(&self, py: Python<'_>, include_revoked: bool) -> PyResult<String> {
+        self.run(py, |db| async move {
+            let rules = db.store.access_rules(include_revoked).await?;
+            Ok(Value::Array(rules.iter().map(rule_json).collect()).to_string())
+        })
+    }
+
+    #[pyo3(signature = (role, action, pattern, note=None))]
+    fn grant_access(
+        &self,
+        py: Python<'_>,
+        role: String,
+        action: String,
+        pattern: String,
+        note: Option<String>,
+    ) -> PyResult<String> {
+        self.run(py, |db| async move {
+            let rule = db
+                .store
+                .grant_access(&role, &action, &pattern, note.as_deref())
+                .await?;
+            Ok(rule_json(&rule).to_string())
+        })
+    }
+
+    fn revoke_access(&self, py: Python<'_>, rule_id: i64) -> PyResult<String> {
+        self.run(py, |db| async move {
+            Ok(rule_json(&db.store.revoke_access(rule_id).await?).to_string())
+        })
+    }
+
+    fn allowed(
+        &self,
+        py: Python<'_>,
+        role: String,
+        action: String,
+        name: String,
+    ) -> PyResult<bool> {
+        self.run(py, |db| async move {
+            db.store.allowed(&role, &action, &name).await
+        })
+    }
+
+    fn principals(&self, py: Python<'_>) -> PyResult<String> {
+        self.run(py, |db| async move {
+            let principals = db.store.principals().await?;
+            Ok(Value::Array(principals.iter().map(principal_json).collect()).to_string())
+        })
+    }
+
+    #[pyo3(signature = (role, name, kind, contact=None, responsible=None))]
+    fn set_principal(
+        &self,
+        py: Python<'_>,
+        role: String,
+        name: String,
+        kind: String,
+        contact: Option<String>,
+        responsible: Option<String>,
+    ) -> PyResult<String> {
+        self.run(py, |db| async move {
+            let principal = db
+                .store
+                .set_principal(
+                    &role,
+                    &name,
+                    &kind,
+                    contact.as_deref(),
+                    responsible.as_deref(),
+                )
+                .await?;
+            Ok(principal_json(&principal).to_string())
+        })
+    }
+
+    fn remove_principal(&self, py: Python<'_>, role: String) -> PyResult<bool> {
+        self.run(
+            py,
+            |db| async move { db.store.remove_principal(&role).await },
+        )
     }
 }
 

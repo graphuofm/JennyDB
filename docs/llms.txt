@@ -84,8 +84,11 @@ With the standalone binary or after `pip install jennydb`, the command is `jenny
 - jennydb_query(ref?, kind?, where?, path_prefix?, include_replaced?, fields?,
   preview_chars?, limit?, cursor?): list facts visible on a branch (default "main"),
   newest first, with a preview of at most 500 characters and the paths that point at
-  each. where matches attrs, like {"topic": "lemma-42"}; path_prefix matches paths,
-  like "chunni/C5/". A path written again lists only its current version unless
+  each. where matches attrs; there are no standard keys, so look at the attrs of
+  existing facts first. path_prefix matches paths, like "chunni/C5/". When filters
+  match nothing, note says how many facts there are without them, and in_use lists the
+  kinds and attribute keys of the newest ones, the values of the keys you asked for,
+  and paths if you gave path_prefix. A path written again lists only its current version unless
   include_replaced is true. fields picks what each item carries, like ["short_id",
   "paths", "attrs"]. Returns items, next_cursor and total. limit is 20 by default, at
   most 100; pass next_cursor as cursor for the next page.
@@ -93,12 +96,23 @@ With the standalone binary or after `pip install jennydb`, the command is `jenny
   of one fact, by id or by path, or of up to 50 paths at once (items). Returns node,
   content, truncated. Up to 4000 characters unless full is true or max_chars says
   otherwise. JSON comes back as JSON (keys in canonical order); JSON cut short comes
-  back as text with truncated true.
+  back as text with truncated true. A fact withdrawn or replaced on ref has withdrawn
+  or replaced true, and a note.
 - jennydb_log(ref?, limit?): recent commits of a branch.
 - jennydb_diff(a, b, limit?): facts visible on one branch and not on the other, and
   paths that differ.
 - jennydb_why(node_id, depth?): the facts a fact was derived from, level by level,
   with the agent and model that produced each.
+- jennydb_link(from, to, relation, note?, branch?): record how one fact relates to
+  another: supports, contradicts, supersedes, refines, duplicates, cites (or another
+  word). "A contradicts B" is from A to B. The link is a fact of kind "link" on your
+  branch, derived from [from, to]; it is merged and retracted like any other.
+- jennydb_impact(node_id, ref?, depth?, limit?): what depends on a fact: dependents
+  (everything derived from it, level by level) and links (to it or to its
+  dependents), on every branch, each with written_by, on_ref (whether ref, default
+  "main", shows it) and replaced (shown only as an old version of a path). To correct a
+  wrong fact: put the correction, link it to the wrong one (supersedes), retract the
+  wrong one, then correct what depends on it. A link alone does not hide it.
 - jennydb_merge(source?, into?, wait_seconds?): submit a branch (default: yours) into
   "main" (or another target). A protected target queues a request and waits up to
   wait_seconds (default 20) for it. Your own unprotected branch is merged at once.
@@ -123,7 +137,10 @@ fill in agent for you with Claude Code's own id of the calling (sub)agent, and k
 every tool call and final report on runs/<agent>. With them, do not set agent
 yourself. jennydb_why then shows each author's run branch.
 
-No tool can write a protected branch, delete a branch or collect garbage.
+No tool can write a protected branch, delete a branch or collect garbage. An admin
+may also limit which branch names you may create and which targets you may merge
+into: jennydb_status shows yours under access (null: not limited). When
+jennydb_branch is refused, give it a full name that one of those patterns covers.
 
 ## Error codes
 
@@ -159,10 +176,12 @@ The ones you are most likely to meet:
         request = db.merge_request(br.name, into="main")
         db.release("lemma-42")
 
-Database: branch, checkout, branches, get, read, log, diff, derivation, stats,
+Database: branch, checkout, branches, get, read, log, diff, derivation, impact, stats,
 merge_request, merge_status, merge, conflicts, resolve_conflict, claim, lease, release,
-kv_get, kv_set. Branch: put, retract, set_path, commit, discard, head, nodes, get_path,
-delete. A Branch buffers put, retract and set_path until commit. Errors are subclasses
+kv_get, kv_set, access_rules, grant_access, revoke_access, allowed, principals,
+set_principal, remove_principal (the last seven are `jennydb access`; only admins may
+change anything). Branch: put, link, retract, set_path, commit, discard, head, nodes,
+get_path, delete. A Branch buffers put, link, retract and set_path until commit. Errors are subclasses
 of jennydb.Error with code, message and hint; the class name is the code in camel case
 (REF_CONFLICT is jennydb.RefConflict).
 
@@ -170,7 +189,8 @@ of jennydb.Error with code, message and hint; the class name is the code in came
 
 `jennydb --help` lists every command; each takes `--json` and then prints the envelope
 above. For people and scripts: init, doctor, branch (create, list, delete, protect),
-put, import, get, cat, nodes, path (get, set), log, diff, why, merge (request, status,
+put, import, get, cat, nodes, path (get, set), log, diff, why, link, impact, access
+(list, grant, revoke, check, describe, forget), merge (request, status,
 run), merge-worker, conflicts, resolve, claim, release, gc, stats, schema, version, mcp.
 
 ## SQL
@@ -183,6 +203,8 @@ Everything is in ordinary tables in the schema "jennydb" and can be read with SQ
     jennydb.diff(a, b)             what differs between two refs
     jennydb.log(ref, limit)        commit history
     jennydb.derivation(node, depth)  where a fact came from
+    jennydb.dependents(node, depth)  what was derived from a fact, links included
+    jennydb.visible_at(ref, ids)     which of these facts a ref shows
     jennydb.stats()                deduplication ratio and counts
 
 Write through the tools, the SDK or the command line, not with SQL: ids are hashes

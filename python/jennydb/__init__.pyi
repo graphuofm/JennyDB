@@ -41,6 +41,28 @@ class Node:
         content: bytes | str | dict[str, Any] | list[Any] | None = None,
     ) -> None: ...
 
+class Link:
+    relation: str
+    from_: str
+    to: str
+    def __init__(self, relation: str, from_: str, to: str) -> None: ...
+
+class ImpactItem:
+    node: Node
+    depth: int
+    on_ref: bool
+    link: Link | None
+    authors: list[str]
+    replaced: bool
+    def __init__(self, node: Node, depth: int, on_ref: bool, link: Link | None, authors: list[str], replaced: bool = False) -> None: ...
+
+class Impact:
+    node: Node
+    authors: list[str]
+    items: list[ImpactItem]
+    total: int
+    def __init__(self, node: Node, authors: list[str], items: list[ImpactItem], total: int) -> None: ...
+
 class CommitInfo:
     id: str
     short_id: str
@@ -153,6 +175,48 @@ class Stats:
         refs: int,
     ) -> None: ...
 
+class AccessRule:
+    id: int
+    role: str
+    action: str
+    pattern: str
+    note: str | None
+    granted_by: str
+    granted_at: datetime.datetime
+    revoked_by: str | None
+    revoked_at: datetime.datetime | None
+    def __init__(
+        self,
+        id: int,
+        role: str,
+        action: str,
+        pattern: str,
+        note: str | None,
+        granted_by: str,
+        granted_at: datetime.datetime,
+        revoked_by: str | None,
+        revoked_at: datetime.datetime | None,
+    ) -> None: ...
+
+class Principal:
+    role: str
+    name: str
+    kind: str
+    contact: str | None
+    responsible: str | None
+    updated_by: str
+    updated_at: datetime.datetime
+    def __init__(
+        self,
+        role: str,
+        name: str,
+        kind: str,
+        contact: str | None,
+        responsible: str | None,
+        updated_by: str,
+        updated_at: datetime.datetime,
+    ) -> None: ...
+
 class Page(Generic[_T]):
     items: list[_T]
     next_cursor: str | None
@@ -179,6 +243,7 @@ class Branch:
         canonical_key: str | None = None,
         split_json: bool = True,
     ) -> NodeRef: ...
+    def link(self, from_: NodeId, to: NodeId, relation: str, *, note: str | None = None) -> NodeRef: ...
     def retract(self, node_id: NodeId) -> None: ...
     def set_path(self, path: str, node_id: NodeId | None) -> None: ...
     def commit(self, message: str | None = None, *, idempotency_key: str | None = None) -> CommitInfo: ...
@@ -216,6 +281,7 @@ class Database:
     def log(self, ref: str = "main", *, limit: int = 20) -> list[CommitInfo]: ...
     def diff(self, a: str, b: str) -> Diff: ...
     def derivation(self, node_id: NodeId, *, depth: int = 5) -> list[tuple[Node, int]]: ...
+    def impact(self, node_id: NodeId, *, ref: str = "main", depth: int = 5, limit: int = 100) -> Impact: ...
     def stats(self) -> Stats: ...
     def merge_request(
         self, source: str, *, into: str = "main", policy: dict[str, Any] | None = None
@@ -236,6 +302,21 @@ class Database:
     def release(self, key: str) -> None: ...
     def kv_get(self, key: str) -> tuple[Any, int] | None: ...
     def kv_set(self, key: str, value: Any, *, expected_version: int) -> int: ...
+    def access_rules(self, *, include_revoked: bool = False) -> list[AccessRule]: ...
+    def grant_access(self, role: str, action: str, pattern: str, *, note: str | None = None) -> AccessRule: ...
+    def revoke_access(self, rule_id: int) -> AccessRule: ...
+    def allowed(self, role: str, action: str, name: str) -> bool: ...
+    def principals(self) -> list[Principal]: ...
+    def set_principal(
+        self,
+        role: str,
+        *,
+        name: str,
+        kind: str = "person",
+        contact: str | None = None,
+        responsible: str | None = None,
+    ) -> Principal: ...
+    def remove_principal(self, role: str) -> bool: ...
 
 def connect(
     url: str | None = None,

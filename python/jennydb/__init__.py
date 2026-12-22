@@ -102,6 +102,42 @@ class Node:
 
 
 @dataclasses.dataclass(frozen=True)
+class Link:
+    """A link between two nodes: ``from_`` relates to ``to`` by ``relation``."""
+
+    relation: str
+    from_: str
+    to: str
+
+
+@dataclasses.dataclass(frozen=True)
+class ImpactItem:
+    """A node that depends on the one asked about, found by :meth:`Database.impact`."""
+
+    node: Node
+    #: 1 for a node derived from it directly, 2 for one derived from that, ...
+    depth: int
+    #: Whether the ref asked about shows this node.
+    on_ref: bool
+    #: Set when the node is a link.
+    link: Optional[Link]
+    #: The agents that wrote it.
+    authors: List[str]
+    #: Whether that ref shows it only as an old version, replaced on its path.
+    replaced: bool = False
+
+
+@dataclasses.dataclass(frozen=True)
+class Impact:
+    node: Node
+    authors: List[str]
+    #: Nearest first, at most the limit asked for.
+    items: List[ImpactItem]
+    #: How many were found in all.
+    total: int
+
+
+@dataclasses.dataclass(frozen=True)
 class CommitInfo:
     id: str
     short_id: str
@@ -172,6 +208,41 @@ class Stats:
     nodes: int
     commits: int
     refs: int
+
+
+@dataclasses.dataclass(frozen=True)
+class AccessRule:
+    """Members of the database role ``role`` may do ``action`` on names ``pattern`` covers."""
+
+    id: int
+    #: A database role, or ``public`` for everyone.
+    role: str
+    #: ``branch`` (create branches) or ``merge`` (ask for merges into a target)
+    action: str
+    #: ``*``, a name, or a prefix like ``teams/a/*``
+    pattern: str
+    note: Optional[str]
+    granted_by: str
+    granted_at: datetime.datetime
+    #: Set once the rule is revoked.
+    revoked_by: Optional[str]
+    revoked_at: Optional[datetime.datetime]
+
+
+@dataclasses.dataclass(frozen=True)
+class Principal:
+    """Who a database role is."""
+
+    role: str
+    #: A name for people to read, like ``Nightly literature agent``.
+    name: str
+    #: ``person``, ``agent`` or ``service``
+    kind: str
+    contact: Optional[str]
+    #: The role answerable for this one.
+    responsible: Optional[str]
+    updated_by: str
+    updated_at: datetime.datetime
 
 
 @dataclasses.dataclass(frozen=True)
@@ -275,6 +346,32 @@ def _lease(d: Dict[str, Any]) -> Lease:
 
 def _request(d: Dict[str, Any]) -> MergeRequest:
     return MergeRequest(**d)
+
+
+def _rule(d: Dict[str, Any]) -> AccessRule:
+    return AccessRule(
+        id=d["id"],
+        role=d["role"],
+        action=d["action"],
+        pattern=d["pattern"],
+        note=d["note"],
+        granted_by=d["granted_by"],
+        granted_at=_time(d["granted_at_ms"]),  # type: ignore[arg-type]
+        revoked_by=d["revoked_by"],
+        revoked_at=_time(d["revoked_at_ms"]),
+    )
+
+
+def _principal(d: Dict[str, Any]) -> Principal:
+    return Principal(
+        role=d["role"],
+        name=d["name"],
+        kind=d["kind"],
+        contact=d["contact"],
+        responsible=d["responsible"],
+        updated_by=d["updated_by"],
+        updated_at=_time(d["updated_at_ms"]),  # type: ignore[arg-type]
+    )
 
 
 def _is_json(content_type: str) -> bool:
@@ -443,6 +540,14 @@ class Branch:
         )
         return _node_ref(id)
 
+    def link(self, from_: NodeId, to: NodeId, relation: str, *, note: Optional[str] = None) -> NodeRef:
+        """Adds a link to the next commit: ``from_`` relates to ``to`` by ``relation``,
+        such as ``"supports"``, ``"contradicts"``, ``"supersedes"``, ``"refines"``,
+        ``"duplicates"`` or ``"cites"``. A link is a node of kind ``link``: it can be
+        retracted, merged and listed like any other."""
+        id = self._native.link(self._buffer, _id(from_, "from_"), _id(to, "to"), relation, note)
+        return _node_ref(id)
+
     def retract(self, node_id: NodeId) -> None:
         """Withdraws a node from this branch in the next commit. History is kept."""
         self._retracts.append(_id(node_id))
@@ -607,6 +712,25 @@ class Database:
         tree = json.loads(self._native.derivation(_id(node_id), depth))
         return [(_node(d), level) for d, level in tree]
 
+    def impact(self, node_id: NodeId, *, ref: str = "main", depth: int = 5, limit: int = 100) -> Impact:
+        """What depends on a node: every node derived from it, directly or not, and the
+        links to and from it, on any branch, nearest first. ``on_ref`` says which ones
+        ``ref`` shows, ``replaced`` which of those are old versions there."""
+        d = json.loads(self._native.impact(_id(node_id), ref, depth, limit))
+
+        def item(i: Dict[str, Any]) -> ImpactItem:
+            link = i["link"]
+            return ImpactItem(
+                node=_node(i["node"]),
+                depth=i["depth"],
+                on_ref=i["on_ref"],
+                link=None if link is None else Link(relation=link["relation"], from_=link["from"], to=link["to"]),
+                authors=i["authors"],
+                replaced=i["replaced"],
+            )
+
+        return Impact(node=_node(d["node"]), authors=d["authors"], items=[item(i) for i in d["items"]], total=d["total"])
+
     def stats(self) -> Stats:
         return Stats(**json.loads(self._native.stats()))
 
@@ -687,6 +811,57 @@ class Database:
         text = _json_arg(value, "value")
         return self._native.kv_set(key, "null" if text is None else text, expected_version)
 
+    # ---- access ------------------------------------------------------------------------
+
+    def access_rules(self, *, include_revoked: bool = False) -> List[AccessRule]:
+        """The access rules, oldest first. While an action has no active rule it is not
+        limited."""
+        return [_rule(d) for d in json.loads(self._native.access_rules(bool(include_revoked)))]
+
+    def grant_access(self, role: str, action: str, pattern: str, *, note: Optional[str] = None) -> AccessRule:
+        """Lets members of a database role create branches (``action="branch"``) or ask
+        for merges into targets (``"merge"``) whose names ``pattern`` covers: ``*``, a
+        name, or a prefix like ``teams/a/*``. ``role`` is often a team's group role;
+        ``public`` is everyone. ``note`` says why, and is kept with the rule.
+
+        Once an action has a rule, only its rules allow it. The schema owner and admins
+        are not limited. Admins only: ``PermissionDenied`` for anyone else.
+        """
+        return _rule(json.loads(self._native.grant_access(role, action, pattern, note)))
+
+    def revoke_access(self, rule_id: int) -> AccessRule:
+        """Revokes a rule by its id and returns it. The rule is kept, marked with who
+        revoked it and when. Revoking the last rule of an action lifts the limit on it.
+        ``InvalidArgument`` if there is no such active rule. Admins only."""
+        return _rule(json.loads(self._native.revoke_access(rule_id)))
+
+    def allowed(self, role: str, action: str, name: str) -> bool:
+        """Whether the access rules let ``role`` do ``action`` (``branch`` or ``merge``)
+        on ``name``."""
+        return self._native.allowed(role, action, name)
+
+    def principals(self) -> List[Principal]:
+        """Who the database roles are, by role; only those someone has described."""
+        return [_principal(d) for d in json.loads(self._native.principals())]
+
+    def set_principal(
+        self,
+        role: str,
+        *,
+        name: str,
+        kind: str = "person",
+        contact: Optional[str] = None,
+        responsible: Optional[str] = None,
+    ) -> Principal:
+        """Says who a database role is, replacing everything said before: a ``name`` for
+        people to read, a ``kind`` (``person``, ``agent`` or ``service``), a ``contact``
+        and the ``responsible`` role, usually a person's. Admins only."""
+        return _principal(json.loads(self._native.set_principal(role, name, kind, contact, responsible)))
+
+    def remove_principal(self, role: str) -> bool:
+        """Forgets who a role is. Returns whether anything was recorded. Admins only."""
+        return self._native.remove_principal(role)
+
 
 def connect(
     url: Optional[str] = None,
@@ -729,6 +904,11 @@ __all__ = [
     "Conflict",
     "Lease",
     "Stats",
+    "Link",
+    "Impact",
+    "ImpactItem",
+    "AccessRule",
+    "Principal",
     "Page",
     "Error",
     "NotInitialized",

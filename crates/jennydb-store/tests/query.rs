@@ -348,6 +348,56 @@ async fn sql_functions_agree_with_the_reference_model_on_random_histories() {
             .map(|c| c.id)
             .collect();
         assert_eq!(log, model.log(*c, 7), "log of commit {i}");
+
+        // The listing: every page, the total, and the paths of what it lists.
+        let current: BTreeMap<String, ObjectId> = model
+            .paths(*c)
+            .into_iter()
+            .filter_map(|(p, n)| Some((p, n?)))
+            .collect();
+        let named: BTreeSet<ObjectId> = current.values().copied().collect();
+        let replaced: BTreeSet<ObjectId> = model
+            .ancestors(*c)
+            .iter()
+            .flat_map(|a| model.commits[a].paths.clone())
+            .filter_map(|(_, n)| n)
+            .filter(|n| !named.contains(n))
+            .collect();
+        for exclude_replaced in [true, false] {
+            let filter = NodeFilter {
+                exclude_replaced,
+                ..NodeFilter::default()
+            };
+            let mut expected = model.visible(*c);
+            if exclude_replaced {
+                expected.retain(|n| !replaced.contains(n));
+            }
+            for limit in [1, 3, 200] {
+                let mut cursor: Option<String> = None;
+                let mut seen = Vec::new();
+                loop {
+                    let l = store
+                        .listing(&reference, &filter, limit, cursor.as_deref())
+                        .await
+                        .unwrap();
+                    assert_eq!(l.total, expected.len() as u64, "total of commit {i}");
+                    let ids: BTreeSet<ObjectId> = l.page.items.iter().map(|n| n.id).collect();
+                    let paths: Vec<(String, ObjectId)> = current
+                        .iter()
+                        .filter(|(_, n)| ids.contains(n))
+                        .map(|(p, n)| (p.clone(), *n))
+                        .collect();
+                    assert_eq!(l.paths, paths, "paths of commit {i}");
+                    seen.extend(l.page.items.iter().map(|n| n.id));
+                    cursor = l.page.next_cursor;
+                    if cursor.is_none() {
+                        break;
+                    }
+                }
+                assert_eq!(seen.len(), expected.len(), "nothing listed twice");
+                assert_eq!(seen.into_iter().collect::<BTreeSet<_>>(), expected);
+            }
+        }
     }
 
     // Differences between random pairs.
@@ -1036,4 +1086,113 @@ async fn current_versions_path_prefixes_and_counts() {
         .unwrap_err();
     assert_eq!(bad.code, ErrorCode::InvalidArgument);
     db.drop().await;
+}
+
+/// SPEC A.15: what depends on a fact, links included, and which of it a ref shows.
+#[tokio::test]
+async fn impact_follows_derivations_and_links() {
+    let Some((db, store)) = setup().await else {
+        return;
+    };
+    store.create_branch("work", "main", None).await.unwrap();
+    let a = text_node("fact", "a", None, &[]);
+    let b = text_node("lemma", "b uses a", None, &[a.id]);
+    let c = text_node("result", "c uses b", None, &[b.id]);
+    let d = text_node("fact", "d", None, &[]);
+    let link = jennydb_store::core::prepare_link(
+        d.id,
+        a.id,
+        "contradicts",
+        Some("d shows a fails for n = 0"),
+    )
+    .unwrap();
+    let all = [a.clone(), b.clone(), c.clone(), d.clone(), link.clone()];
+    store.write_nodes(&all).await.unwrap();
+    let ids: Vec<ObjectId> = all.iter().map(|n| n.id).collect();
+    store
+        .commit(
+            &who("a"),
+            &CommitRequest {
+                branch: "work",
+                adds: &ids,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    store
+        .commit(
+            &who("a"),
+            &CommitRequest {
+                branch: "work",
+                retracts: &[c.id],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    let impact = store.impact("work", &a.id, 5, 100).await.unwrap();
+    assert_eq!(impact.node.id, a.id);
+    assert_eq!(impact.total, 3);
+    let found: BTreeMap<ObjectId, (u32, bool, Option<jennydb_store::core::Link>)> = impact
+        .items
+        .iter()
+        .map(|i| (i.info.id, (i.depth, i.on_ref, i.link.clone())))
+        .collect();
+    assert_eq!(found[&b.id], (1, true, None));
+    // Retracted on work, but still derived from a: listed, not shown.
+    assert_eq!(found[&c.id], (2, false, None));
+    let (depth, on_ref, read) = found[&link.id].clone();
+    assert_eq!((depth, on_ref), (1, true));
+    let read = read.expect("a link");
+    assert_eq!(
+        (read.relation.as_str(), read.from, read.to),
+        ("contradicts", d.id, a.id)
+    );
+    // Nearest first.
+    assert!(impact.items.windows(2).all(|w| w[0].depth <= w[1].depth));
+
+    // The other end of the link sees it too; main shows none of it.
+    let from_d = store.impact("main", &d.id, 5, 100).await.unwrap();
+    assert_eq!(from_d.items.len(), 1);
+    assert!(!from_d.items[0].on_ref);
+    // Limits.
+    assert_eq!(store.impact("work", &a.id, 1, 100).await.unwrap().total, 2);
+    let one = store.impact("work", &a.id, 5, 1).await.unwrap();
+    assert_eq!((one.items.len(), one.total), (1, 3));
+    // A fact nothing depends on.
+    assert_eq!(store.impact("work", &c.id, 5, 100).await.unwrap().total, 0);
+    assert_eq!(
+        store
+            .impact("work", &ObjectId::from_bytes([7; 32]), 5, 100)
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::NodeNotFound
+    );
+
+    // A database from before migration 4 keeps working; impact says what to do.
+    db.admin_sql(
+        "DROP FUNCTION jennydb.dependents(bytea, integer); \
+         DROP FUNCTION jennydb.visible_at(text, bytea[]); \
+         DELETE FROM jennydb.schema_migrations WHERE version = 4",
+    )
+    .await;
+    store.ensure_ready().await.unwrap();
+    assert_eq!(store.schema_status().await.unwrap().pending(), vec![4]);
+    let e = store.impact("work", &a.id, 5, 100).await.unwrap_err();
+    assert_eq!(e.code, ErrorCode::SchemaMismatch);
+    assert!(e.hint.contains("jennydb init"), "{}", e.hint);
+    assert!(
+        store
+            .nodes("work", &NodeFilter::default(), 10, None)
+            .await
+            .is_ok()
+    );
+    assert_eq!(
+        store.init(InitOptions::default()).await.unwrap().applied,
+        vec![4]
+    );
+    assert_eq!(store.impact("work", &a.id, 5, 100).await.unwrap().total, 3);
 }

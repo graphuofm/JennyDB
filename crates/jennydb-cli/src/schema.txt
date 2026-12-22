@@ -8,6 +8,11 @@ FUNCTIONS (a "ref" is a branch or tag name, or a commit id in hex, 8 digits or m
                                       change is 'only_in_a', 'only_in_b' or 'path'
   jennydb.log(ref, n)              -> (id, author, message, generation, created_at, parents), newest first
   jennydb.derivation(node, depth)  -> (node_id, depth): the node and what it was derived from
+  jennydb.dependents(node, depth)  -> (node_id, depth): the node and what was derived from it, links
+                                      included (a link is kind 'link', derived from [from, to])
+  jennydb.visible_at(ref, ids)     -> (node_id): which of the given nodes ref shows
+  jennydb.allowed(role, action, name) -> boolean: whether access rules let role create
+                                      branch name (action 'branch') or merge into it ('merge')
   jennydb.stats()                  -> (produced_bytes, stored_bytes, dedup_ratio, objects, nodes, commits, refs)
   jennydb.ancestors(commit)        -> (id, generation) of every commit reachable from commit
   jennydb.resolve(ref)             -> commit id for a ref name or id prefix, or NULL
@@ -38,6 +43,10 @@ TABLES (ids are 32-byte bytea; use encode(id, 'hex') to print them)
   audit_log      id, ref_name, at, actor, action, old_commit, new_commit, prev_hash, hash
   objects        id, kind (1 chunk, 2 blob, 3 node, 4 commit), codec (0 raw, 1 zstd), raw_size, data
   object_refs    (src, dst): which object refers to which
+  access_rules   id, grantee, action ('branch' or 'merge'), pattern, note, granted_by,
+                 granted_at, revoked_by, revoked_at
+  principals     role, display_name, kind ('person', 'agent', 'service'), contact,
+                 responsible, updated_by, updated_at
 
 NOTES
   - db_user is the database role that wrote a row; agents cannot choose it. author, agent,

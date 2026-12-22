@@ -13,6 +13,8 @@
 //! short summary on standard error. The numbers published in `docs/benchmarks.md` come
 //! from this tool.
 
+mod history;
+
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -78,6 +80,23 @@ enum Command {
         /// Nodes per commit.
         #[arg(long, default_value_t = 100)]
         batch: usize,
+    },
+    /// Build a history of many commits (`linear` or `merged`) for `history-read`.
+    HistoryLoad {
+        #[arg(long)]
+        shape: String,
+        #[arg(long)]
+        commits: usize,
+    },
+    /// Time the reads of a ref.
+    HistoryRead {
+        #[arg(required = true)]
+        refs: Vec<String>,
+        #[arg(long, default_value_t = 11)]
+        reps: usize,
+        /// Seconds after which a case stops repeating (at least three runs).
+        #[arg(long, default_value_t = 8)]
+        budget: u64,
     },
 }
 
@@ -615,7 +634,10 @@ async fn writers(store: &Store, writers: usize, nodes: usize, batch: usize) -> R
 
 async fn run(cli: &Cli) -> Result<Value> {
     let store = Store::connect(&cli.url).await?;
-    store.init(InitOptions { no_roles: false }).await?;
+    // Reads run on the schema as it is, so that migrations can be compared.
+    if !matches!(cli.command, Command::HistoryRead { .. }) {
+        store.init(InitOptions { no_roles: false }).await?;
+    }
     let mut report = match &cli.command {
         Command::Dedup {
             trajectories,
@@ -633,6 +655,10 @@ async fn run(cli: &Cli) -> Result<Value> {
             nodes,
             batch,
         } => writers(&store, *n, *nodes, *batch).await?,
+        Command::HistoryLoad { shape, commits } => history::load(&store, shape, *commits).await?,
+        Command::HistoryRead { refs, reps, budget } => {
+            history::read(&store, refs, *reps, *budget).await?
+        }
     };
     report["postgres"] = Value::String(server_version(&store).await?);
     Ok(report)

@@ -1,0 +1,18 @@
+---
+source: crates/jennydb-cli/tests/mcp.rs
+expression: value
+---
+{
+  "items": [],
+  "next_cursor": null,
+  "total": 0,
+  "in_use": {
+    "kinds": [
+      "claim"
+    ],
+    "attr_keys": [
+      "topic"
+    ]
+  },
+  "note": "No fact on main matches these filters, but without them there are 3. Do not conclude that nothing is known: query again without the filters, or with what in_use lists (taken from the newest facts)."
+}
